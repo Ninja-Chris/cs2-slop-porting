@@ -21,12 +21,34 @@
 // Console (sv_cheats 1): tpc_list (each trigger's destinations in order and the one used last), tpc_log 0|1.
 
 import { Instance } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 
 /** map -> [{ k: input number, n: target name, a: UseLandmarkAngles 0/1, d: [[x, y, z] ...] destinations in CS:GO's order }] */
 const DATA = /*TPC_DATA_BEGIN*/{}/*TPC_DATA_END*/;
 
 let LOG = 0;
-const say = (s) => Instance.Msg(`[teleport_cycle] ${s}`);
+const say = (s) => csApi.Msg(`[teleport_cycle] ${s}`);
 
 function mapEntries() {
     let name = "";
@@ -45,7 +67,7 @@ const state = new Map();    // input number -> { order: [entity], last: index us
 
 /** the entities named n, in CS:GO's order: each data place takes the nearest one not taken yet; any left over go last */
 function orderFor(E) {
-    const found = Instance.FindEntitiesByName(E.n).filter((x) => x && x.IsValid());
+    const found = csApi.FindEntitiesByName(E.n).filter((x) => x && x.IsValid());
     const left = new Set(found), order = [];
     for (const p of E.d) {
         let best, bd = Infinity;
@@ -121,15 +143,15 @@ Instance.OnRoundStart(() => reset("round start"));     // map entities are new e
 if (typeof Instance.OnScriptReload === "function") Instance.OnScriptReload({ after: () => reset("reloaded") });
 
 const arg = (a) => String(a === undefined ? "" : a).trim();
-if (typeof Instance.RegisterCheatCommand === "function") {
-    Instance.RegisterCheatCommand("tpc_list", () => {
+if (typeof csApi.RegisterCheatCommand === "function") {
+    csApi.RegisterCheatCommand("tpc_list", () => {
         for (const E of ENTRIES) {
             const st = state.get(E.k);
             const names = st ? st.order.map((x, i) => `${i + 1}:${x.IsValid() ? x.GetClassName() : "(gone)"}`).join(" ") : "(not set up)";
             say(`tpc_${E.k} -> ${E.n}${E.a ? " (UseLandmarkAngles)" : ""}: ${names}; last ${st && st.last >= 0 ? st.last + 1 : "none"}`);
         }
     });
-    Instance.RegisterCheatCommand("tpc_log", (a) => {
+    csApi.RegisterCheatCommand("tpc_log", (a) => {
         LOG = Number(arg(a)) ? 1 : 0;
         say(`log ${LOG}`);
     });

@@ -24,12 +24,34 @@
 // Console (sv_cheats 1): so_list, so_log 0|1.
 
 import { Instance, Entities, CustomHudLayout } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 
 /** map -> { hud: custom_hud_layout name, e: [{ g: group, n: name, s: [[panel id ("" = none / can't draw), time, named 0|1] x up to 10]] }] } */
 const DATA = /*SO_DATA_BEGIN*/{}/*SO_DATA_END*/;
 
 let LOG = 0;
-const say = (s) => Instance.Msg(`[screen_overlay] ${s}`);
+const say = (s) => csApi.Msg(`[screen_overlay] ${s}`);
 
 function mapData() {
     let name = "";
@@ -128,11 +150,17 @@ function reset(why) {
     if (LOG) say(`${why}: none showing`);
 }
 
-Instance.SetThink(() => {
-    const now = Instance.GetGameTime();
-    if (active && slot >= 0 && until >= 0 && now >= until) startSlot(active, slot + 1);
-    Instance.SetNextThink(now);
-});
+// CS2 refuses a second SetThink ("Callback \"Think\" already registered"), and a script reload in tools mode runs this file again:
+// unguarded, the error stopped the file there and none of the inputs below were registered after a reload
+try {
+    Instance.SetThink(() => {
+        const now = Instance.GetGameTime();
+        if (active && slot >= 0 && until >= 0 && now >= until) startSlot(active, slot + 1);
+        Instance.SetNextThink(now);
+    });
+} catch (e) {
+    if (!String(e).includes("already registered")) throw e;
+}
 
 const groups = new Map();
 for (const E of ENTS) {
@@ -153,12 +181,12 @@ Instance.OnActivate(() => {
 Instance.OnRoundStart(() => reset("round start"));
 if (typeof Instance.OnScriptReload === "function") Instance.OnScriptReload({ after: () => { reset("reloaded"); Instance.SetNextThink(Instance.GetGameTime()); } });
 
-if (typeof Instance.RegisterCheatCommand === "function") {
-    Instance.RegisterCheatCommand("so_list", () => {
+if (typeof csApi.RegisterCheatCommand === "function") {
+    csApi.RegisterCheatCommand("so_list", () => {
         for (const E of ENTS) say(`so_${E.g} ${E.n}: ${E.s.map((o, i) => o && o[2] ? `${i + 1}:${o[0] || "(none)"}/${o[1]}` : "").filter(Boolean).join(" ")}`
             + (active === E ? ` <- active, overlay ${slot + 1}` : ""));
     });
-    Instance.RegisterCheatCommand("so_log", (a) => {
+    csApi.RegisterCheatCommand("so_log", (a) => {
         LOG = Number(String(a === undefined ? "" : a).trim()) ? 1 : 0;
         say(`log ${LOG}`);
     });

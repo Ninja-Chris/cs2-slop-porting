@@ -2,7 +2,7 @@
 // HEAL (negative damage), change its timing while the map runs, and grow / shrink like an env_fire.
 //
 // SETUP
-// 1. vmap_convert_merged.py does this step (copies the file, adds the point_script). By hand: save as  content/csgo_addons/<addon>/scripts/hurt_zone.js  and add a point_script whose cs_script is
+// 1. vmap_asset_slop_import.py does this step (copies the file, adds the point_script). By hand: save as  content/csgo_addons/<addon>/scripts/hurt_zone.js  and add a point_script whose cs_script is
 //    scripts/hurt_zone.vjs  (any targetname, e.g. hurt_script).
 // 2. Make a zone out of any entity whose targetname starts with "hurt_". Two kinds:
 //    - TRIGGER zone: a trigger_multiple (a brush). The zone is exactly the brush; the script hooks its OnStartTouch /
@@ -75,6 +75,28 @@
 // Written against Valve's point_script.d.ts and checked with a stand-in engine only. Not run in CS2.
 
 import { Instance, CSDamageTypes, CSDamageFlags } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -111,7 +133,7 @@ function log(msg, key = "") {
     if (left <= 0) return;
     logLeftOf.set(key, left - 1);
     logTotal++;
-    Instance.Msg("hurt_zone: " + msg + (left === 1 && key ? "  (no more lines for this zone)" : ""));
+    csApi.Msg("hurt_zone: " + msg + (left === 1 && key ? "  (no more lines for this zone)" : ""));
 }
 
 // ---- Helpers ----
@@ -456,7 +478,7 @@ function resetZone(z) {
 // ---- Touch tracking (trigger zones) ----
 function hook(z) {
     const add = (output, fn) => {
-        const id = Instance.ConnectOutput(z.ent, output, fn);
+        const id = csApi.ConnectOutput(z.ent, output, fn);
         if (id !== undefined) z.conns.push(id);
     };
     add("OnStartTouch", (d) => {
@@ -483,7 +505,7 @@ const USER_ACTIONS = {
 function hookUser(z) {
     const names = z.kind === "fire" ? USER_ACTIONS.fire : USER_ACTIONS.other;
     names.forEach((action, i) => {
-        const id = Instance.ConnectOutput(z.ent, `OnUser${i + 1}`, () => {
+        const id = csApi.ConnectOutput(z.ent, `OnUser${i + 1}`, () => {
             log(`${z.name}: ${action} (FireUser${i + 1})`, z.name + ":io");
             if (z.kind === "fire") FIRE_ACTIONS[action](z);
             else ACTIONS[action](z);
@@ -502,22 +524,22 @@ function parentName(ent) {
 }
 
 function scan() {
-    for (const z of zones) for (const id of z.conns) Instance.DisconnectOutput(id);
+    for (const z of zones) for (const id of z.conns) csApi.DisconnectOutput(id);
     zones = [];
     logLeftOf.clear(); // every round gets its own lines
     logTotal = 0;
     const seen = new Set();
     const ents = [];
-    for (const cls of TRIGGER_CLASSES) ents.push(...Instance.FindEntitiesByClass(cls));
-    for (const cls of VOLUME_CLASSES) ents.push(...Instance.FindEntitiesByClass(cls));
+    for (const cls of TRIGGER_CLASSES) ents.push(...csApi.FindEntitiesByClass(cls));
+    for (const cls of VOLUME_CLASSES) ents.push(...csApi.FindEntitiesByClass(cls));
     // and by name, whatever the class (CS2 entity names take a trailing * wildcard)
     let byName = 0;
     try {
-        const named = Instance.FindEntitiesByName(PREFIX + "*");
+        const named = csApi.FindEntitiesByName(PREFIX + "*");
         byName = named.length;
         ents.push(...named);
     } catch (e) {
-        Instance.Msg(`hurt_zone: search by name failed (${e})`);
+        csApi.Msg(`hurt_zone: search by name failed (${e})`);
     }
     for (const e of ents) {
         if (!e.IsValid()) continue;
@@ -535,14 +557,14 @@ function scan() {
     }
     registerInputs();
     if (LOG) {
-        Instance.Msg(`hurt_zone: ${zones.length} zone(s) found (${byName} entit(ies) named ${PREFIX}*, info_target: ${Instance.FindEntitiesByClass("info_target").length})`);
+        csApi.Msg(`hurt_zone: ${zones.length} zone(s) found (${byName} entit(ies) named ${PREFIX}*, info_target: ${csApi.FindEntitiesByClass("info_target").length})`);
         for (const z of zones.slice(0, 30)) {
-            if (z.kind === "fire") Instance.Msg(`hurt_zone:   ${z.name}  ${z.conns.length} output hook(s)  parent ${parentName(z.ent)}  fire size ${z.fire.size}  attack ${z.fire.attack}s  full damage ${Math.trunc(1 + (z.fire.maxHeat * z.fire.maxHeat / 64) * 0.1 * z.fire.ds)}/s  ${z.fire.state}${z.fire.enabled ? "" : " disabled"}  label ${z.label}`);
-            else if (z.kind === "laser") Instance.Msg(`hurt_zone:   ${z.name}  ${z.conns.length} output hook(s)  parent ${parentName(z.ent)}  laser  ${z.dmg}/s  end ${laserEnd(z) ? "found" : "MISSING"}  phase ${z.phase}`);
-            else Instance.Msg(`hurt_zone:   ${z.name}  ${z.conns.length} output hook(s)  parent ${parentName(z.ent)}  ${z.kind}  dmg ${z.dmg}  every ${z.interval}s  phase ${z.phase}`);
+            if (z.kind === "fire") csApi.Msg(`hurt_zone:   ${z.name}  ${z.conns.length} output hook(s)  parent ${parentName(z.ent)}  fire size ${z.fire.size}  attack ${z.fire.attack}s  full damage ${Math.trunc(1 + (z.fire.maxHeat * z.fire.maxHeat / 64) * 0.1 * z.fire.ds)}/s  ${z.fire.state}${z.fire.enabled ? "" : " disabled"}  label ${z.label}`);
+            else if (z.kind === "laser") csApi.Msg(`hurt_zone:   ${z.name}  ${z.conns.length} output hook(s)  parent ${parentName(z.ent)}  laser  ${z.dmg}/s  end ${laserEnd(z) ? "found" : "MISSING"}  phase ${z.phase}`);
+            else csApi.Msg(`hurt_zone:   ${z.name}  ${z.conns.length} output hook(s)  parent ${parentName(z.ent)}  ${z.kind}  dmg ${z.dmg}  every ${z.interval}s  phase ${z.phase}`);
         }
     }
-    if (DEBUG) Instance.Msg(`hurt_zone: ${zones.length} zones`);
+    if (DEBUG) csApi.Msg(`hurt_zone: ${zones.length} zones`);
 }
 
 // ---- Inputs ----
@@ -609,7 +631,7 @@ function hit(z, pawn, dmg) {
     try {
         hit2(z, pawn, dmg);
     } catch (e) {
-        Instance.Msg(`hurt_zone: ${z.name} damage/heal call failed: ${e}`);
+        csApi.Msg(`hurt_zone: ${z.name} damage/heal call failed: ${e}`);
     }
 }
 
@@ -676,7 +698,7 @@ function volumeReach(z, pawn, scale) {
 function laserEnd(z) {
     if (z.end && z.end.IsValid()) return z.end;
     try {
-        const found = Instance.FindEntitiesByName(PREFIX + "laserend_" + z.label);
+        const found = csApi.FindEntitiesByName(PREFIX + "laserend_" + z.label);
         z.end = found.length ? found[0] : undefined;
     } catch (e) {
         z.end = undefined;
@@ -826,7 +848,7 @@ function think() {
     try {
         think2();
     } catch (e) {
-        if (thinkErrors++ < 5) Instance.Msg(`hurt_zone: error: ${(e && e.stack) || e}`);
+        if (thinkErrors++ < 5) csApi.Msg(`hurt_zone: error: ${(e && e.stack) || e}`);
     }
 }
 function think2() {

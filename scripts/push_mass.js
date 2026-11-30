@@ -1,4 +1,39 @@
-// push_mass.js (v12): v12 adds CS:GO's 2000 u/s cap on physics objects (capSpeeds, end of file).
+// push_mass.js (v18): a physics prop or physbox that runs into a player now knocks them, as in CS:GO with
+// cs_enable_player_physics_box 1 (knockPass, KNOCK_PLAYERS; the comment there says what is CS:GO's rule and what is an
+// estimate). Only props the converter tagged with a mass. A prop that is pressed steadily into a player (no speed of its own
+// left once CS2 has stopped it) does not move them. Not seen in game: DEBUG_KNOCK prints each knock.
+// v17: a player caught by a moving or turning brush falls clear of it again, as in CS:GO with
+// cs_enable_player_physics_box 1 (moverPass, MOVER_UNSTICK). Both games push a player out of a moving brush's way with the
+// same code (Source 1's push, read in CS2's server binary), and that push can leave the player's box inside the brush or
+// exactly on it. CS2's player move (read there too) then cannot move at all and gives up all its speed: the player hangs on
+// the brush. CS:GO's player also had an 85 kg physics box that the brush's physics body shoved clear, and a player found
+// inside something was put where that box was (Source SDK player.cpp, CBasePlayer::VPhysicsShadowUpdate: the player's place
+// is traced, and "allsolid / startsolid" sets it to the box's). A brush moved by the game does not count as touching a
+// physics object there (CS:GO's vphysics.dll, the player controller's IsInContact skips objects the game controls), so the
+// player's speed was left alone and they simply fell on. CS2 has no such box.
+// Here a player whose box is inside a brush, or in the air and stopped at once on a face that is no floor, is put at the
+// nearest place clear of the brush along the way its surface moved there since the last tick; nothing else about them
+// changes. The brushes next to a player in the air are read every tick, and those next to a standing player every fourth
+// tick (v17; what is read stays read for a second), so a brush that catches a player is already known to move. Only a brush
+// that comes from more than 48 units away within those four ticks (over 750 units a second) still costs one tick.
+// Not seen in game. If players still hang on a brush, debug_watch.js's dw_player says what the game has them standing on / in.
+// v14: a flat side of the player's box against a flat face of a prop is now two contacts, the two ends of the
+// strip where they touch, both belonging to the one 85 kg box. v13 used one contact in the middle of the strip. A player
+// overlapping the prop's middle then turned it (the middle of the strip is off-centre), the next tick the turned face touched
+// the box's corner on the other side of the prop's middle and was turned back, and so on: the prop shook instead of being
+// pushed straight, and turned or not depending on the tick. With the two ends a strip that reaches both sides of the prop's
+// middle pushes it straight (neither end can leave the box), and a strip all on one side turns it about the end nearest the
+// middle, which is the same point the box's corner touches once the prop has started to turn.
+// v13: pushing and turning a prop now go together as they did in CS:GO. Two things were wrong in v11 / v12:
+// - The push was applied at the player's CENTRE. CS:GO's player box touches a prop with a face or a corner, up to 16 units to
+//   the side of its centre: a push that turned the prop in CS:GO could go straight through its middle here (push, no turn), and a
+//   player standing off to one side kept turning a prop that had already swung flush against them (turn, no push). The push is
+//   now applied where the box touches (contactOffsets).
+// - Every prop turned as if it were a 49-unit box (ROT_K2 = 400): a wide crate turned on the spot and took none of the push
+//   along, a small prop hardly turned. The converter now writes the footprint into the name (push_<mass>_s<x>x<y>_<name>);
+//   names without it keep ROT_K2. The tag also says where the middle of the model is when its origin is somewhere else
+//   (o<x>x<y>): the prop turns about its middle.
+// v12 adds CS:GO's 2000 u/s cap on physics objects (capSpeeds, end of file).
 // push_mass.js (v11): make player pushes on physics props scale with prop mass, and let players' weight tip
 // func_physbox balance plates.
 //
@@ -81,12 +116,34 @@
 // 1. Save in: <Steam>/steamapps/common/Counter-Strike Global Offensive/
 //    content/csgo_addons/<your addon>/scripts/push_mass.js
 // 2. In Hammer, add a point_script entity and pick this file in its cs_script field.
-// 3. The mass comes from the prop's name: <name>__pm<mass> (written automatically by
-//    rebuild_lighting.py, e.g. "crate1__pm120") or push_<mass>_<name> by hand
-//    (e.g. "push_5_ball1"). Props without either are left alone.
-// 4. Rotation assumes the prop's origin is near its horizontal centre.
+// 3. The mass comes from the prop's name: push_<mass>_<name> (written by vmap_asset_slop_import.py, with the footprint tag
+//    s<x>x<y>[o<x>x<y>] after the mass; or by hand, e.g. "push_5_ball1"), or the older <name>__pm<mass>. Props without either
+//    are left alone.
+// 4. Without the o<x>x<y> part of the tag, rotation takes the prop's origin as its horizontal centre.
 
-import { Instance, CSInputs } from "cs_script/point_script";
+import { Instance, CSInputs, CSMoveType } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -220,12 +277,39 @@ const BLOCK_TRACE_Z = 12;
 
 // ---- Rotation ----
 const ROTATE_PROPS = true;
-// Higher = props resist turning more. About (width^2 + depth^2) / 12 for a box.
+// Higher = props resist turning more. About (width^2 + depth^2) / 12 for a box. Only for names without the converter's
+// footprint tag (push_<mass>_s<x>x<y>_<name>).
 const ROT_K2 = 400;
 // Multiplier on the computed spin. 0 disables, 1 is physically proportional.
 const ROT_GAIN = 0.5;
 // Spin speed cap in radians per second.
 const MAX_SPIN = 2.0;
+
+// ---- Moving brushes (v15, see the top) ----
+const MOVER_UNSTICK = true;
+// How far (units) from the middle of the player's box a brush is looked for, along the six axes.
+const MOVER_REACH = 48;
+// The places tried, in units along the brush surface's own movement, nearest first. The first one free is used.
+const MOVER_STEPS = [0.25, 0.5, 1, 2, 3, 4, 6, 8, 12, 16];
+// A brush that moved less than this (units, at the player) since it was last looked at is standing still: not this pass's business.
+const MOVER_MIN_MOVE = 0.01;
+// A move down of 1 unit that gets no further than this (as a part of it) counts as stopped at once.
+const MOVER_FLUSH = 0.02;
+// CS:GO's own limits (Source SDK player.cpp): below this speed (u/s) of the brush at the player, nothing is done until the free
+// place is this far (units) away.
+const MOVER_MIN_SPEED = 10;
+const MOVER_MIN_DIST = 2;
+const MOVER_GROUND_EVERY = 4; // ticks between looks around a player who stands (a player in the air is looked around every tick)
+// Print each player moved clear of a brush.
+const DEBUG_MOVER = false;
+
+// A physics prop / physbox that runs into a player gives them part of its speed, as CS:GO's player physics box did (knockPass).
+// CS2 only takes impact damage there (read in its server binary: the player's collision handler works out damage and nothing
+// else, and the box update that carried the speed over in CS:GO is gone).
+const KNOCK_PLAYERS = true;
+// (u/s) props slower than this are not followed, and a knock smaller than this is not given (CS:GO: VPHYS_MAX_VEL 10)
+const KNOCK_MIN_SPEED = 10;
+const DEBUG_KNOCK = false;
 
 // ---- Player ----
 // Cut the part of the player's speed into the prop that exceeds the prop's
@@ -272,7 +356,7 @@ let uid = 0;
 const UNIQUE_RE = /_u\d+$/;
 
 // The mass is read from the prop's name, in either form:
-//   <name>__pm<mass>   written by rebuild_lighting.py from the model's .phy (12.5 is written 12p5), e.g. "crate1__pm120"
+//   <name>__pm<mass>   (older form) from the model's .phy (12.5 is written 12p5), e.g. "crate1__pm120"
 //   push_<mass>_<name> set by hand, e.g. "push_200_crate1"
 // A trailing "&0001" (template name fixup) or "_u3" (added below) is ignored.
 function massFromName(name) {
@@ -280,6 +364,63 @@ function massFromName(name) {
     if (m) return Number(m[1].replace("p", "."));
     m = /^push_(\d+(?:\.\d+)?)_/.exec(name);
     return m ? Number(m[1]) : undefined;
+}
+
+// The footprint tag of a name (push_<mass>_s<x>x<y>_<name>, units) -> k^2 for turning about the vertical, or undefined
+function k2FromName(name) {
+    const m = /^push_\d+(?:\.\d+)?_s(\d+)x(\d+)(?:om?\d+xm?\d+)?_/.exec(name);
+    return m ? (Number(m[1]) * Number(m[1]) + Number(m[2]) * Number(m[2])) / 12 : undefined;
+}
+// The middle of the prop (what a push turns it about): its origin, moved by the name tag's o<x>x<y> (the model's own axes,
+// m = minus; written when the model's origin is not in the middle of it), turned by the prop's yaw.
+function middleOf(prop, name) {
+    const po = prop.GetAbsOrigin();
+    const m = /^push_\d+(?:\.\d+)?_s\d+x\d+o(m?)(\d+)x(m?)(\d+)_/.exec(name);
+    if (!m) return po;
+    const ox = (m[1] ? -1 : 1) * Number(m[2]), oy = (m[3] ? -1 : 1) * Number(m[4]);
+    const y = (prop.GetAbsAngles().yaw * Math.PI) / 180;
+    return { x: po.x + Math.cos(y) * ox - Math.sin(y) * oy, y: po.y + Math.sin(y) * ox + Math.cos(y) * oy, z: po.z };
+}
+
+// Where the player's box touches the prop, as an offset from the player's origin (horizontal). (px, py) = the push direction
+// (into the prop), from the box trace's surface normal.
+// - Normal not along x or y: the prop's face met one of the box's upright edges, the corner furthest along the push.
+// - Normal along x or y: the prop met the box's flat side. Thin upright slices of that side are traced toward the prop; the
+//   ones that reach it first are the contact: one slice for a corner of the prop, a strip of them for a face flush against
+//   the side, and then the two ends of the strip are the contacts (a list of one or two offsets is returned).
+const PROBE_OFFSETS = [-14, -10, -6, -2, 2, 6, 10, 14];
+function contactOffsets(pawn, o, hull, prop, px, py, dist) {
+    if (Math.abs(px) > 0.02 && Math.abs(py) > 0.02) return [{ x: 16 * Math.sign(px), y: 16 * Math.sign(py) }];
+    const len = 16 + dist + 2;
+    const hits = [];
+    let best = Infinity;
+    for (const s of PROBE_OFFSETS) {
+        const start = { x: o.x - py * s, y: o.y + px * s, z: o.z };
+        const tr = Instance.TraceBox({
+            mins: { x: -2, y: -2, z: hull.mins.z },
+            maxs: { x: 2, y: 2, z: hull.maxs.z },
+            start,
+            end: { x: start.x + px * len, y: start.y + py * len, z: start.z },
+            ignoreEntity: pawn,
+            ignorePlayers: true,
+        });
+        if (!tr.didHit || tr.startedInSolid || !tr.hitEntity || !sameEnt(tr.hitEntity, prop)) continue;
+        const d = tr.fraction * len;
+        hits.push([s, d]);
+        if (d < best) best = d;
+    }
+    const near = hits.filter(([, d]) => d <= best + 0.75).map(([x]) => x);
+    if (!near.length) return [{ x: 0, y: 0 }];
+    const at = (s) => ({ x: px * 16 - py * s, y: py * 16 + px * s });
+    if (near.length === 1) return [at(near[0])];
+    // (each slice is 4 wide: the strip runs 2 past the outer slices' middles)
+    return [at(Math.min(...near) - 2), at(Math.max(...near) + 2)];
+}
+
+// ducking or ducked (IsCrouching / IsCrouched are marked for removal: IsDucking / IsDucked where the game has them)
+function isDucked(pawn) {
+    if (typeof pawn.IsDucking === "function" && typeof pawn.IsDucked === "function") return pawn.IsDucking() || pawn.IsDucked();
+    return pawn.IsCrouching() || pawn.IsCrouched();
 }
 
 function isProp(cls) {
@@ -371,7 +512,7 @@ function isWallAhead(prop, px, py, pawn) {
 function renameNewProps() {
     const seen = new Set();
     for (const cls of ["prop_physics", "prop_physics_override"]) {
-        for (const ent of Instance.FindEntitiesByClass(cls)) {
+        for (const ent of csApi.FindEntitiesByClass(cls)) {
             let name = ent.GetEntityName();
             if (massFromName(name) === undefined) continue;
             // Only props that share a name are renamed; the first keeps it, so outputs
@@ -397,7 +538,7 @@ const armed = new Set();
 const armInputs = new Set();
 function registerArmInputs() {
     const names = Object.keys(PHYSBOX_MASS);
-    for (const cls of PHYSBOX_CLASSES) for (const ent of Instance.FindEntitiesByClass(cls)) names.push(ent.GetEntityName().replace(/&\d+$/, ""));
+    for (const cls of PHYSBOX_CLASSES) for (const ent of csApi.FindEntitiesByClass(cls)) names.push(ent.GetEntityName().replace(/&\d+$/, ""));
     for (const pname of names) {
         const info = physboxInfo(pname);
         if (!info || !info.weight || info.arm !== "input" || armInputs.has(pname)) continue;
@@ -417,7 +558,7 @@ Instance.OnRoundStart(() => {
 });
 
 function start() {
-    Instance.Msg("push_mass: script activated");
+    csApi.Msg("push_mass: script activated");
     registerArmInputs();
     renameNewProps();
     lastTime = Instance.GetGameTime();
@@ -428,13 +569,13 @@ Instance.OnActivate(start);
 // In tools mode, saving the .js reloads the script and clears every callback (the think too); OnActivate doesn't fire again.
 if (typeof Instance.OnScriptReload === "function") Instance.OnScriptReload({ after: start });
 
-Instance.OnBeforePlayerDamage((event) => {
+csApi.OnBeforePlayerDamage((event) => {
     const inf = event.inflictor;
     const valid = inf && inf.IsValid();
     const name = valid ? inf.GetEntityName() : "";
 
     if (DEBUG_DAMAGE) {
-        Instance.Msg(
+        csApi.Msg(
             `damage ${event.damage} types ${event.damageTypes} inflictor ${
                 valid ? inf.GetClassName() + "/" + name : "none"
             }`,
@@ -450,7 +591,7 @@ Instance.OnBeforePlayerDamage((event) => {
         if (pushedAt !== undefined && Instance.GetGameTime() - pushedAt < SELF_PUSH_WINDOW) {
             const pv = inf.GetAbsVelocity();
             if (Math.hypot(pv.x, pv.y, pv.z) < SAFE_PROP_SPEED) {
-                if (DEBUG) Instance.Msg(`${name}: damage to its own pusher cancelled`);
+                if (DEBUG) csApi.Msg(`${name}: damage to its own pusher cancelled`);
                 return { abort: true };
             }
         }
@@ -461,7 +602,7 @@ Instance.OnBeforePlayerDamage((event) => {
     const v = inf.GetAbsVelocity();
     const speed = Math.hypot(v.x, v.y, v.z);
     if (speed < SAFE_PROP_SPEED) {
-        if (DEBUG) Instance.Msg(`${name}: damage cancelled (prop speed ${speed.toFixed(0)})`);
+        if (DEBUG) csApi.Msg(`${name}: damage cancelled (prop speed ${speed.toFixed(0)})`);
         return { abort: true };
     }
 });
@@ -581,7 +722,7 @@ function applyWeight(dt, now) {
             ent.Teleport({ angularVelocity });
         }
         if (debug) {
-            Instance.Msg(
+            csApi.Msg(
                 `weight ${name}: players ${feet.length} (x${feet.map((f) => f.k).join(" x")}${feet.some((f) => f.land) ? ", landing " + feet.filter((f) => f.land).map((f) => f.land.toFixed(0)).join(" ") + " u/s" : ""}), spin read ${w0.x.toFixed(2)} ${w0.y.toFixed(2)} ${w0.z.toFixed(2)}, ` +
                     `added ${(dw.x * unit).toFixed(3)} ${(dw.y * unit).toFixed(3)} ${(dw.z * unit).toFixed(3)} (${ANGVEL_DEGREES ? "deg" : "rad"}/s)`,
             );
@@ -590,6 +731,221 @@ function applyWeight(dt, now) {
 }
 
 // CS:GO's wish direction from the movement keys and view yaw (undefined when no key moves the player)
+// ---- Moving brushes ----
+// entity -> { o, a, t (where it is, and when that was read), po, pa, pt (the reading before), keep }: the brushes players were
+// found inside or next to. Each is read every tick for a second after the last time (keep), so its movement is known at once
+// when a player is caught by it again; only the very first time costs a tick.
+const moverSeen = new Map();
+function moverRead(r, e, now) {
+    if (r.t === now) return;
+    r.po = r.o;
+    r.pa = r.a;
+    r.pt = r.t;
+    r.o = e.GetAbsOrigin();
+    r.a = e.GetAbsAngles();
+    r.t = now;
+}
+// the entities within MOVER_REACH of the middle of a player's box, along the six axes
+function moverAround(pawn, c, found) {
+    for (const [x, y, z] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+        const tr = Instance.TraceLine({
+            start: c,
+            end: { x: c.x + x * MOVER_REACH, y: c.y + y * MOVER_REACH, z: c.z + z * MOVER_REACH },
+            ignoreEntity: pawn,
+            ignorePlayers: true,
+        });
+        const e = tr.hitEntity;
+        if ((tr.didHit || tr.startedInSolid) && e && e.IsValid() && !found.some((f) => sameEnt(f, e))) found.push(e);
+    }
+    return found;
+}
+// read an entity's place now and keep reading it for a second -> its record
+function moverLook(e, now) {
+    const key = entKey(moverSeen, e);
+    let cur = moverSeen.get(key);
+    if (!cur) moverSeen.set(key, (cur = { o: e.GetAbsOrigin(), a: e.GetAbsAngles(), t: now, po: undefined, pa: undefined, pt: 0, keep: 0 }));
+    else moverRead(cur, key, now);
+    cur.keep = now + 1;
+    return cur;
+}
+let moverTick = 0;
+function moverPass(now) {
+    moverTick++;
+    for (const [k, r] of moverSeen) {
+        if (!k.IsValid() || now > r.keep) moverSeen.delete(k);
+        else moverRead(r, k, now);
+    }
+    for (let slot = 0; slot < 64; slot++) {
+        const controller = Instance.GetPlayerController(slot);
+        const pawn = controller ? controller.GetPlayerPawn() : undefined;
+        if (!pawn || !pawn.IsValid() || !pawn.IsAlive()) continue;
+        if (typeof pawn.IsNoclipping === "function" && pawn.IsNoclipping()) continue;
+        const o = pawn.GetAbsOrigin();
+        let here;
+        try {
+            here = Instance.TracePlayer({ start: o, player: pawn });
+        } catch (e) {
+            return; // no player trace in this game version: nothing this pass can do
+        }
+        // Caught = the box is inside something, or a move straight down is stopped at once by something that is no floor while the
+        // player is in the air (CS2's player move, read in its server binary, does not move and drops all speed when every one of its
+        // four tries is stopped at once: that is the hang, whether the game left the box a hair inside the brush or exactly on it)
+        const half = (isDucked(pawn) ? HULL_DUCK : HULL_STAND).maxs.z / 2;
+        const c = { x: o.x, y: o.y, z: o.z + half };
+        const g = pawn.GetGroundEntity();
+        const ground = g && g.IsValid() ? g : undefined;
+        let hint;
+        if (!here.startedInSolid) {
+            const down = Instance.TracePlayer({ start: o, end: { x: o.x, y: o.y, z: o.z - 1 }, player: pawn });
+            const hang = down.didHit && down.fraction <= MOVER_FLUSH && down.normal.z < 0.7 && down.hitEntity && down.hitEntity.IsValid() &&
+                (!ground || sameEnt(ground, down.hitEntity)); // (standing on something else is not hanging)
+            if (!hang) {
+                // a player in the air: what is next to them is read now, so that a brush that catches them is already known to move
+                // (without this the first tick of every catch was lost: a brush is only known to move once it has been read twice)
+                // A player on the ground gets the same look every MOVER_GROUND_EVERY ticks (slots take turns): what is read stays
+                // read for a second, so a brush that reaches a standing player is known to move as well
+                if (!ground || (moverTick + slot) % MOVER_GROUND_EVERY === 0) for (const e of moverAround(pawn, c, [])) moverLook(e, now);
+                continue;
+            }
+            hint = down.hitEntity;
+        }
+        // what is around the player: the entity the traces name, and whatever a line from the middle of the box meets
+        const found = [];
+        if (here.hitEntity && here.hitEntity.IsValid()) found.push(here.hitEntity);
+        if (hint && !found.some((f) => sameEnt(f, hint))) found.push(hint);
+        moverAround(pawn, c, found);
+        // how far each one's surface moved at the player since it was last looked at (its own turn and move, so a brush parented
+        // to a turning one counts as it moves); the one that moved most is the one that caught the player
+        let best, bestLen = MOVER_MIN_MOVE;
+        for (const e of found) {
+            const cur = moverLook(e, now);
+            if (!cur.po || cur.t - cur.pt > 0.1 || cur.t <= cur.pt) continue; // first look at it: one tick later its movement is known
+            const was = { o: cur.po, a: cur.pa, t: cur.pt };
+            // physics props and physboxes are not this pass's: the game collides them with players itself, and the push code above
+            // has a player's box flush against (even a hair inside) the prop they push
+            if (typeof e.GetMoveType === "function" && e.GetMoveType() === CSMoveType.VPHYSICS) continue;
+            const [f0, l0, u0] = axes(was.a), [f1, l1, u1] = axes(cur.a);
+            const rel = { x: c.x - was.o.x, y: c.y - was.o.y, z: c.z - was.o.z };
+            const lx = dot(rel, f0), ly = dot(rel, l0), lz = dot(rel, u0);
+            const d = {
+                x: cur.o.x + f1.x * lx + l1.x * ly + u1.x * lz - c.x,
+                y: cur.o.y + f1.y * lx + l1.y * ly + u1.y * lz - c.y,
+                z: cur.o.z + f1.z * lx + l1.z * ly + u1.z * lz - c.z,
+            };
+            const len = Math.hypot(d.x, d.y, d.z);
+            if (len > bestLen) {
+                bestLen = len;
+                best = { e, dir: { x: d.x / len, y: d.y / len, z: d.z / len }, speed: len / (now - was.t) };
+            }
+        }
+        if (!best) continue;
+        // a brush that lies ahead of the player the way it moves is moving away from them, not into them: left alone
+        const ahead = Instance.TraceLine({
+            start: c,
+            end: { x: c.x + best.dir.x * MOVER_REACH, y: c.y + best.dir.y * MOVER_REACH, z: c.z + best.dir.z * MOVER_REACH },
+            ignoreEntity: pawn,
+            ignorePlayers: true,
+        });
+        if (ahead.didHit && !ahead.startedInSolid && ahead.hitEntity && sameEnt(ahead.hitEntity, best.e)) continue;
+        for (const step of MOVER_STEPS) {
+            const pos = { x: o.x + best.dir.x * step, y: o.y + best.dir.y * step, z: o.z + best.dir.z * step };
+            if (Instance.TracePlayer({ start: pos, player: pawn }).startedInSolid) continue;
+            // (clear of the brush, not just out of it: resting exactly on it a move down would be stopped at once again)
+            const on = Instance.TracePlayer({ start: pos, end: { x: pos.x, y: pos.y, z: pos.z - 1 }, player: pawn });
+            if (on.didHit && on.fraction <= MOVER_FLUSH && on.normal.z < 0.7 && on.hitEntity && sameEnt(on.hitEntity, best.e)) continue;
+            // not through a wall: nothing but the brush itself between the old middle and the new one
+            const wall = Instance.TraceLine({ start: c, end: { x: pos.x, y: pos.y, z: pos.z + half }, ignoreEntity: best.e, ignorePlayers: true });
+            if (wall.didHit) break;
+            // CS:GO only corrected the player once the physics box was 2 units from them or 10 u/s off their speed
+            // (VPHYS_MAX_DISTANCE, VPHYS_MAX_VEL): a slow brush has to be that far into the player first
+            if (best.speed < MOVER_MIN_SPEED && step < MOVER_MIN_DIST) break;
+            if (typeof pawn.Move === "function") pawn.Move({ position: pos });
+            else pawn.Teleport({ position: pos });
+            if (DEBUG_MOVER) {
+                csApi.Msg(`player ${slot} inside ${best.e.GetClassName()} ${best.e.GetEntityName() || "(unnamed)"} (it moved ${bestLen.toFixed(2)} at them): put ${step} clear`);
+            }
+            break;
+        }
+    }
+}
+
+// Props that were moving at the end of the last tick, with the speed they had then (capSpeeds fills it: after this script's own
+// pushes, so it is the speed they went into the game's physics step with).
+let knockMoving = [];
+// CS:GO (Source SDK player.cpp, CBasePlayer::VPhysicsShadowUpdate, with cs_enable_player_physics_box 1): a prop that hits the
+// player's 85 kg box moves the box, the box then "touched a physics object", and when its speed differs from the player's by
+// 10 u/s or more the player gets the box's speed added, less its part along the way the player already moves (never more than
+// the player's own speed). Here the box's new speed is taken from an inelastic hit (the "player" surface's elasticity is 0.001):
+// along the line of contact both end up at the same speed, so the box gains prop mass / (prop mass + 85) of the speed the prop
+// closed in with. That share is an estimate of what CS:GO's physics solver gave; the rule for what the player gets of it is the
+// SDK's. CS2 itself stops the prop against the player, which is how a hit is told from a prop that only passes close by.
+function knockPass(dt) {
+    if (!knockMoving.length) return;
+    let pawns;
+    for (const k of knockMoving) {
+        const prop = k.ent;
+        if (!prop.IsValid()) continue;
+        const cls = prop.GetClassName(), name = prop.GetEntityName();
+        const mass = massOf(prop, cls, name);
+        if (mass === undefined) continue;
+        const vp = k.v, sp = Math.hypot(vp.x, vp.y, vp.z);
+        const d = { x: vp.x / sp, y: vp.y / sp, z: vp.z / sp };
+        const vn = prop.GetAbsVelocity();
+        const mid = prop.GetAbsOrigin();
+        if (!pawns) {
+            pawns = [];
+            for (let slot = 0; slot < 64; slot++) {
+                const controller = Instance.GetPlayerController(slot);
+                const pawn = controller ? controller.GetPlayerPawn() : undefined;
+                if (!pawn || !pawn.IsValid() || !pawn.IsAlive()) continue;
+                if (typeof pawn.IsNoclipping === "function" && pawn.IsNoclipping()) continue;
+                pawns.push({ slot, pawn });
+            }
+        }
+        for (const { slot, pawn } of pawns) {
+            const o = pawn.GetAbsOrigin();
+            const hull = isDucked(pawn) ? HULL_DUCK : HULL_STAND;
+            // the prop was heading the player's way
+            if ((o.x - mid.x) * d.x + (o.y - mid.y) * d.y + (o.z + hull.maxs.z / 2 - mid.z) * d.z <= 0) continue;
+            // the player's box against the prop: moved a little the way the prop came from, it meets the prop at once
+            const reach = 2 + sp * dt * 0.5; // (CS2 may have bounced the prop back off the player by now)
+            const tr = Instance.TraceBox({
+                mins: hull.mins,
+                maxs: hull.maxs,
+                start: o,
+                end: { x: o.x - d.x * reach, y: o.y - d.y * reach, z: o.z - d.z * reach },
+                ignoreEntity: pawn,
+                ignorePlayers: true,
+            });
+            if (!(tr.didHit || tr.startedInSolid) || !tr.hitEntity || !sameEnt(tr.hitEntity, prop)) continue;
+            let n = tr.normal;
+            if (tr.startedInSolid || !n || n.x * d.x + n.y * d.y + n.z * d.z <= 0.1) n = d; // (no usable face: the way the prop moved)
+            const pv = pawn.GetAbsVelocity();
+            // how fast the prop closed in on the player along the contact, and whether the game stopped it there this tick
+            const u = (vp.x - pv.x) * n.x + (vp.y - pv.y) * n.y + (vp.z - pv.z) * n.z;
+            if (u <= 0) continue;
+            const lost = (vp.x - vn.x) * n.x + (vp.y - vn.y) * n.y + (vp.z - vn.z) * n.z;
+            if (lost < u * 0.5) continue;
+            const gain = (u * mass) / (mass + REF_MASS);
+            if (gain < KNOCK_MIN_SPEED) continue;
+            // CS:GO's player doesn't take this from what it stands on (that is the ground's own rule there)
+            if (sameEnt(standOf(slot, pawn), prop)) continue;
+            // the box's speed after the hit, less its part along the player's own movement (SDK: dot clamped to the player's speed)
+            const nv = { x: pv.x + n.x * gain, y: pv.y + n.y * gain, z: pv.z + n.z * gain };
+            const len = Math.hypot(pv.x, pv.y, pv.z);
+            if (len > 0) {
+                const dir = { x: pv.x / len, y: pv.y / len, z: pv.z / len };
+                const along = Math.max(-len, Math.min(len, nv.x * dir.x + nv.y * dir.y + nv.z * dir.z));
+                nv.x -= dir.x * along;
+                nv.y -= dir.y * along;
+                nv.z -= dir.z * along;
+            }
+            pawn.Teleport({ velocity: { x: pv.x + nv.x, y: pv.y + nv.y, z: pv.z + nv.z } });
+            if (DEBUG_KNOCK) csApi.Msg(`push_mass: ${name || cls} (mass ${mass}) hit player ${slot} at ${u.toFixed(0)} u/s -> knock ${Math.hypot(nv.x, nv.y, nv.z).toFixed(0)} u/s`);
+        }
+    }
+}
+
 function wishDir(pawn) {
     if (typeof pawn.IsInputPressed !== "function") return undefined;
     const f = (pawn.IsInputPressed(CSInputs.FORWARD) ? 1 : 0) - (pawn.IsInputPressed(CSInputs.BACK) ? 1 : 0);
@@ -603,33 +959,37 @@ function wishDir(pawn) {
 // One prop, every player's box pushing it this tick (CS:GO model, see the v11 notes). Each box is an 85 kg body with
 // no spin of its own moving at u into the prop, and each contact is inelastic: it pushes (never pulls) until the box and
 // the contact point move together. One box: J = (u - v_contact) / (1/85 + 1/m + lever^2 / I), applied at the player's
-// side offset (lever) so it also spins the prop about its yaw. Several boxes are solved together (a few passes over the
-// contacts, as a physics solver does), so players pushing from opposite sides squeeze the prop instead of the last one
-// winning. u = the player's speed for a new touch (any mass), or for a held push min(50, (wish speed into the prop -
+// side offset (lever) so it also spins the prop about its yaw. Several contacts (two ends of a flat touch, several boxes)
+// are solved together (passes over the contacts, as a physics solver does), so players pushing from opposite sides squeeze
+// the prop instead of the last one winning; the two contacts of one box share that box's 85 kg. u = the player's speed for a new touch (any mass), or for a held push min(50, (wish speed into the prop -
 // contact speed) / 2), and 0 for props over PUSH_MASS_LIMIT.
 function pushCsgo(g, now) {
     const { prop, name, mass } = g;
     const pr = prop.GetAbsVelocity();
     if (Math.hypot(pr.x, pr.y) > MAX_EXTERNAL_SPEED) return;
-    const po = prop.GetAbsOrigin();
+    const po = middleOf(prop, name);
     const info = isPhysbox(prop.GetClassName()) ? physboxInfo(name) : undefined;
-    const k2 = info && info.size ? (info.size[0] * info.size[0] + info.size[1] * info.size[1]) / 12 : ROT_K2;
+    const k2 = info && info.size ? (info.size[0] * info.size[0] + info.size[1] * info.size[1]) / 12 : k2FromName(name) || ROT_K2;
     const I = mass * k2;
     const unit = ANGVEL_DEGREES ? 180 / Math.PI : 1;
     const w0 = prop.GetAbsAngularVelocity();
     let vx = pr.x, vy = pr.y, wz = w0.z / unit;
-    const contacts = g.list.map((e) => {
-        const lever = ROTATE_PROPS ? (e.o.x - po.x) * e.py - (e.o.y - po.y) * e.px : 0;
-        const vc = vx * e.px + vy * e.py + wz * lever;
+    const contacts = [];
+    for (const e of g.list) {
+        const levers = e.cs.map((c) => (ROTATE_PROPS ? (e.o.x + c.x - po.x) * e.py - (e.o.y + c.y - po.y) * e.px : 0));
+        // the box's speed into the prop before it pushes: one speed for the box, from the prop's speed at the middle of the touch
+        const vc = vx * e.px + vy * e.py + (wz * levers.reduce((a, b) => a + b, 0)) / levers.length;
         const u = e.impact ? e.approach : PUSH_MASS_LIMIT > 0 && mass > PUSH_MASS_LIMIT ? 0 : Math.min(PUSH_SPEED_LIMIT, 0.5 * (e.wishN - vc));
-        return { e, lever, u, J: 0, k: 1 / (1 / REF_MASS + 1 / mass + (ROTATE_PROPS ? (lever * lever) / I : 0)) };
-    });
+        e.J = 0; // everything this box has pushed with so far
+        for (const lever of levers) contacts.push({ e, lever, u, J: 0, k: 1 / (1 / REF_MASS + 1 / mass + (ROTATE_PROPS ? (lever * lever) / I : 0)) });
+    }
     for (let pass = 0; pass < (contacts.length > 1 ? 50 : 1); pass++) {
         for (const c of contacts) {
             const vc = vx * c.e.px + vy * c.e.py + wz * c.lever;
-            const J = Math.max(0, c.J + (c.u - c.J / REF_MASS - vc) * c.k); // box speed after its own impulse: u - J/85
+            const J = Math.max(0, c.J + (c.u - c.e.J / REF_MASS - vc) * c.k); // box speed after its own impulses: u - J/85
             const dj = J - c.J;
             c.J = J;
+            c.e.J += dj;
             vx += (dj / mass) * c.e.px;
             vy += (dj / mass) * c.e.py;
             wz += (dj * c.lever) / I;
@@ -643,8 +1003,8 @@ function pushCsgo(g, now) {
     const velocity = { x: vx, y: vy, z: pr.z };
     prop.Teleport(ROTATE_PROPS ? { velocity, angularVelocity: { x: w0.x, y: w0.y, z: wz * unit } } : { velocity });
     if (DEBUG) {
-        Instance.Msg(
-            `${name} (mass ${mass}): ${used.map((c) => `${c.e.impact ? "impact" : "push"} ${c.u.toFixed(0)} u/s`).join(", ")}; speed ${Math.hypot(pr.x, pr.y).toFixed(0)} -> ${Math.hypot(vx, vy).toFixed(0)} u/s, spin ${(w0.z / unit).toFixed(2)} -> ${wz.toFixed(2)} rad/s`,
+        csApi.Msg(
+            `${name} (mass ${mass}): ${used.map((c) => `${c.e.impact ? "impact" : "push"} ${c.u.toFixed(0)} u/s`).join(", ")}; lever ${used.map((c) => c.lever.toFixed(0)).join(" ")} u, k2 ${k2.toFixed(0)}; speed ${Math.hypot(pr.x, pr.y).toFixed(0)} -> ${Math.hypot(vx, vy).toFixed(0)} u/s, spin ${(w0.z / unit).toFixed(2)} -> ${wz.toFixed(2)} rad/s`,
         );
     }
 }
@@ -668,6 +1028,8 @@ function tick() {
     }
 
     if (WEIGHT_ON) applyWeight(dt, now);
+    if (MOVER_UNSTICK) moverPass(now);
+    if (KNOCK_PLAYERS) knockPass(dt);
 
     // Every player pushing the same prop is collected first, then each prop is pushed once with their combined effect.
     const groups = new Map();
@@ -704,7 +1066,7 @@ function tick() {
         }
 
         const o = pawn.GetAbsOrigin();
-        const hull = pawn.IsCrouching() || pawn.IsCrouched() ? HULL_DUCK : HULL_STAND;
+        const hull = isDucked(pawn) ? HULL_DUCK : HULL_STAND;
 
         const tr = Instance.TraceBox({
             mins: hull.mins,
@@ -770,16 +1132,18 @@ function tick() {
         if (CSGO_PUSH) {
             // A new touch is an impact at the player's speed; a continued one is the box pressing from the keys.
             const touchedBefore = !!(st && st.touched && sameEnt(st.prop, prop));
-            const ducked = typeof pawn.IsDucked === "function" ? pawn.IsDucked() : pawn.IsCrouched();
+            const ducked = typeof pawn.IsDucked === "function" ? pawn.IsDucked() : /** @type {any} */ (pawn).IsCrouched();
             const W = wd ? RUN_SPEED * (ducked ? DUCK_SPEED_MOD : pawn.IsInputPressed(CSInputs.WALK) ? WALK_SPEED_MOD : 1) : 0;
             const wishN = wd ? W * (wd.x * px + wd.y * py) : 0;
             const approach = pv.x * px + pv.y * py;
-            state.set(slot, { vx: pv.x, vy: pv.y, px, py, t: now, prop, touched: true });
+            // where the box touches the prop (pressed flush, the trace starts inside it: the last contact found is kept)
+            const cs = inside ? st.cs || [{ x: 0, y: 0 }] : contactOffsets(pawn, o, hull, prop, px, py, dist);
+            state.set(slot, { vx: pv.x, vy: pv.y, px, py, t: now, prop, touched: true, cs });
             if (touchedBefore ? wishN <= 0 : approach <= 0) continue; // touching, not pushing into it
             const gk = entKey(groups, prop);
             let g = groups.get(gk);
             if (!g) groups.set(gk, (g = { prop: gk, name, mass, list: [] }));
-            g.list.push({ slot, pawn, pv, o, px, py, into: approach, impact: !touchedBefore, approach, wishN });
+            g.list.push({ slot, pawn, pv, o, px, py, cs, into: approach, impact: !touchedBefore, approach, wishN });
             continue;
         }
 
@@ -851,7 +1215,7 @@ function tick() {
             });
             ps.blockedUntil = now + BLOCK_HOLD;
             ps.lastSet = 0;
-            if (DEBUG) Instance.Msg(`${name}: blocked, holding`);
+            if (DEBUG) csApi.Msg(`${name}: blocked, holding`);
             continue;
         }
 
@@ -906,7 +1270,7 @@ function tick() {
         }
 
         if (DEBUG) {
-            Instance.Msg(
+            csApi.Msg(
                 `${name} (mass ${mass}): pushers ${crowd} into ${into.toFixed(0)} target ${target.toFixed(0)} set ${newAlong.toFixed(0)} u/s, spin ${omega.toFixed(2)} rad/s, dt ${(dt * 1000).toFixed(1)}ms`,
             );
         }
@@ -922,15 +1286,17 @@ function tick() {
 const CSGO_MAX_SPEED = 2000;
 const CAP_CLASSES = ["prop_physics", "prop_physics_override", "prop_physics_multiplayer", "func_physbox", "func_physbox_multiplayer"];
 function capSpeeds() {
+    knockMoving = [];
     for (const cls of CAP_CLASSES) {
-        for (const ent of Instance.FindEntitiesByClass(cls)) {
+        for (const ent of csApi.FindEntitiesByClass(cls)) {
             if (!ent.IsValid()) continue;
             const v = ent.GetAbsVelocity();
             const sp = Math.hypot(v.x, v.y, v.z);
+            if (KNOCK_PLAYERS && sp >= KNOCK_MIN_SPEED) knockMoving.push({ ent, v: sp > CSGO_MAX_SPEED ? { x: (v.x * CSGO_MAX_SPEED) / sp, y: (v.y * CSGO_MAX_SPEED) / sp, z: (v.z * CSGO_MAX_SPEED) / sp } : v });
             if (sp <= CSGO_MAX_SPEED) continue;
             const f = CSGO_MAX_SPEED / sp;
             ent.Teleport({ velocity: { x: v.x * f, y: v.y * f, z: v.z * f } });
-            if (DEBUG) Instance.Msg(`push_mass: ${ent.GetEntityName() || cls} capped ${sp.toFixed(0)} -> ${CSGO_MAX_SPEED} u/s`);
+            if (DEBUG) csApi.Msg(`push_mass: ${ent.GetEntityName() || cls} capped ${sp.toFixed(0)} -> ${CSGO_MAX_SPEED} u/s`);
         }
     }
 }

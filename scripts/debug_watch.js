@@ -17,8 +17,36 @@
 //   dw_io <name> [output ...]       a line each time one of these outputs fires on an entity of that name, with the activator.
 //                                   Default: the usual outputs of the entity's class (logic_relay OnTrigger, logic_timer OnTimer, ...)
 //   dw_io off                       disconnects them all
+//   dw_player [slot] [ticks]        a line every [ticks] ticks (default 4) for that player (default slot 0), and at once when
+//                                   something changes: place, velocity, what they stand on, whether their box is inside
+//                                   something solid (and what), and every entity within 2 units of each side of the box with
+//                                   that entity's own velocity. For a player who hangs on a moving / turning brush instead of
+//                                   falling: the lines say whether the game thinks they stand on it, are inside it, or neither.
+//   dw_player off                   stops it
 
 import { Instance } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -33,7 +61,7 @@ function setThinkOnce(fn) {
 }
 
 
-const say = (s) => Instance.Msg(`[debug_watch] ${s}`);
+const say = (s) => csApi.Msg(`[debug_watch] ${s}`);
 const f0 = (v) => `${v.x.toFixed(0)} ${v.y.toFixed(0)} ${v.z.toFixed(0)}`;
 const f1 = (v) => `${v.x.toFixed(1)} ${v.y.toFixed(1)} ${v.z.toFixed(1)}`;
 const fa = (a) => `${a.pitch.toFixed(1)} ${a.yaw.toFixed(1)} ${a.roll.toFixed(1)}`;
@@ -44,14 +72,14 @@ function find(name) {
     if (!name) return [];
     if (name.startsWith("class:")) {             // unnamed entities: every entity of that class (e.g. class:prop_ragdoll)
         try {
-            return (Instance.FindEntitiesByClass(name.slice(6)) || []).filter((e) => e && e.IsValid());
+            return (csApi.FindEntitiesByClass(name.slice(6)) || []).filter((e) => e && e.IsValid());
         } catch (e) {
             return [];
         }
     }
     const get = (n) => {
         try {
-            return (Instance.FindEntitiesByName(n) || []).filter((e) => e && e.IsValid());
+            return (csApi.FindEntitiesByName(n) || []).filter((e) => e && e.IsValid());
         } catch (e) {
             return [];
         }
@@ -88,19 +116,34 @@ const angDiff = (a, b) => ((((a - b) % 360) + 540) % 360) - 180;
 
 // ---- watch
 const watches = new Map(); // name -> { every, last: Map<entity, {o, v}> }
+// The entry of last for this entity. Nothing says the game hands back the same script object for an entity on every search; if it
+// does not, the object stored last tick is not the one found now (every tick would print a "new" line). Both objects read the live
+// entity, so the same class, name and place right now is the same entity (two unnamed twins on one spot count as one).
+function lastKey(last, e) {
+    if (last.has(e)) return e;
+    for (const k of last.keys()) {
+        if (!k.IsValid() || k.GetClassName() !== e.GetClassName() || k.GetEntityName() !== e.GetEntityName()) continue;
+        const a = k.GetAbsOrigin(), b = e.GetAbsOrigin();
+        if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) + Math.abs(a.z - b.z) < 0.01) return k;
+    }
+    return undefined;
+}
 let tick = 0, thinking = false;
 function think() {
     Instance.SetNextThink(Instance.GetGameTime());
-    if (!watches.size) {
+    if (!watches.size && !pw) {
         thinking = false;
         return;
     }
     tick++;
+    if (pw) playerLine();
     for (const [name, W] of watches) {
         const ents = find(name);
         for (const e of ents) {
             const o = e.GetAbsOrigin(), v = e.GetAbsVelocity();
-            const p = W.last.get(e);
+            const key = lastKey(W.last, e);
+            const p = key ? W.last.get(key) : undefined;
+            if (key && key !== e) W.last.delete(key);
             if (p) {
                 const dv = len({ x: v.x - p.v.x, y: v.y - p.v.y, z: v.z - p.v.z });
                 const dO = len({ x: o.x - p.o.x, y: o.y - p.o.y, z: o.z - p.o.z });
@@ -122,6 +165,45 @@ function think() {
         }
     }
 }
+// ---- player state
+let pw = null; // { slot, every, last }
+const SIDES = [{ side: "+x", x: 1, y: 0, z: 0 }, { side: "-x", x: -1, y: 0, z: 0 }, { side: "+y", x: 0, y: 1, z: 0 }, { side: "-y", x: 0, y: -1, z: 0 },
+    { side: "up", x: 0, y: 0, z: 1 }, { side: "down", x: 0, y: 0, z: -1 }];
+function playerLine() {
+    const c = Instance.GetPlayerController(pw.slot);
+    const pawn = c ? c.GetPlayerPawn() : undefined;
+    if (!pawn || !pawn.IsValid() || !pawn.IsAlive()) return;
+    const o = pawn.GetAbsOrigin(), v = pawn.GetAbsVelocity();
+    const g = pawn.GetGroundEntity();
+    const ground = g && g.IsValid() ? label(g) : "none";
+    let inside = "no";
+    try {
+        const tr = Instance.TracePlayer({ start: o, player: pawn });
+        if (tr.startedInSolid || tr.didHit) inside = tr.hitEntity && tr.hitEntity.IsValid() ? label(tr.hitEntity) : "something (no entity given)";
+    } catch (e) {
+        inside = "?";
+    }
+    const near = [];
+    for (const { side, x, y, z } of SIDES) {
+        let tr;
+        try {
+            tr = Instance.TracePlayer({ start: o, end: { x: o.x + x * 2, y: o.y + y * 2, z: o.z + z * 2 }, player: pawn });
+        } catch (e) {
+            continue;
+        }
+        if (!tr.didHit || !tr.hitEntity || !tr.hitEntity.IsValid()) continue;
+        const h = tr.hitEntity;
+        if (h.GetClassName() === "worldent" || h.GetClassName() === "worldspawn") continue;
+        near.push(`${side} ${label(h)} v ${f0(h.GetAbsVelocity())}${parentOf(h)}`);
+    }
+    const state = `${ground}|${inside}|${near.map((x) => x.split(" v ")[0]).join(",")}`;
+    const changed = state !== pw.last;
+    pw.last = state;
+    if (!changed && tick % pw.every !== 0) return;
+    say(`t=${time()} s${pw.slot}${changed ? " CHANGE" : ""} at ${f1(o)} vel ${f1(v)} stands on ${ground}; inside ${inside}; ` +
+        `touching ${near.length ? near.join("; ") : "nothing"}`);
+}
+
 function startThink() {
     if (thinking) return;
     thinking = true;
@@ -151,19 +233,19 @@ let ioConns = [];
 
 const words = (a) => String(a === undefined ? "" : a).trim().split(/\s+/).filter(Boolean);
 
-Instance.RegisterCheatCommand("dw_find", (a) => {
+csApi.RegisterCheatCommand("dw_find", (a) => {
     const [name] = words(a);
     const ents = find(name);
     if (!ents.length) return say(`dw_find ${name || "<name>"}: nothing by that name`);
     for (const e of ents) say(describe(e));
 });
-Instance.RegisterCheatCommand("dw_class", (a) => {
+csApi.RegisterCheatCommand("dw_class", (a) => {
     const w = words(a).filter((x) => x.toLowerCase() !== "near");
     const [cls, ref, rad] = w;
     if (!cls) return say("dw_class <classname> [near <name>] [radius, default 512]");
     let ents = [];
     try {
-        ents = (Instance.FindEntitiesByClass(cls) || []).filter((e) => e && e.IsValid());
+        ents = (csApi.FindEntitiesByClass(cls) || []).filter((e) => e && e.IsValid());
     } catch (e) {
         ents = [];
     }
@@ -182,7 +264,7 @@ Instance.RegisterCheatCommand("dw_class", (a) => {
     for (const e of ents.slice(0, 40)) say(describe(e));
     if (ents.length > 40) say(`... ${ents.length - 40} more`);
 });
-Instance.RegisterCheatCommand("dw_watch", (a) => {
+csApi.RegisterCheatCommand("dw_watch", (a) => {
     const [name, n] = words(a);
     if (!name) return say("dw_watch <name> [ticks] | dw_watch off");
     if (name === "off") {
@@ -194,7 +276,19 @@ Instance.RegisterCheatCommand("dw_watch", (a) => {
     say(`watching ${name} (${find(name).length} now), a line every ${every} tick(s), JUMP lines at once`);
     startThink();
 });
-Instance.RegisterCheatCommand("dw_rel", (a) => {
+csApi.RegisterCheatCommand("dw_player", (a) => {
+    const w = words(a);
+    if (w[0] === "off") {
+        pw = null;
+        return say("player lines stopped");
+    }
+    const slot = Math.max(0, Math.floor(Number(w[0]) || 0));
+    const every = Math.max(1, Math.floor(Number(w[1]) || 4));
+    pw = { slot, every, last: "" };
+    say(`player slot ${slot}: a line every ${every} tick(s), and at once on a change (dw_player off to stop)`);
+    startThink();
+});
+csApi.RegisterCheatCommand("dw_rel", (a) => {
     const [name, ref] = words(a);
     if (!name || !ref) return say("dw_rel <name> <reference>");
     const A = find(name), B = find(ref);
@@ -209,11 +303,11 @@ Instance.RegisterCheatCommand("dw_rel", (a) => {
         }
     }
 });
-Instance.RegisterCheatCommand("dw_io", (a) => {
+csApi.RegisterCheatCommand("dw_io", (a) => {
     const w = words(a);
     if (!w.length) return say("dw_io <name> [output ...] | dw_io off");
     if (w[0] === "off") {
-        for (const id of ioConns) Instance.DisconnectOutput(id);
+        for (const id of ioConns) csApi.DisconnectOutput(id);
         say(`${ioConns.length} output hook(s) removed`);
         ioConns = [];
         return;
@@ -226,7 +320,7 @@ Instance.RegisterCheatCommand("dw_io", (a) => {
         for (const out of w.length > 1 ? w.slice(1) : outputsFor(e.GetClassName())) {
             let id;
             try {
-                id = Instance.ConnectOutput(e, out, ({ activator, value }) => {
+                id = csApi.ConnectOutput(e, out, ({ activator, value }) => {
                     const act = activator && activator.IsValid() ? label(activator) : "none";
                     say(`t=${time()} ${nm} ${out}${value !== undefined ? " (" + value + ")" : ""}, activator ${act}`);
                 });
@@ -242,11 +336,11 @@ Instance.RegisterCheatCommand("dw_io", (a) => {
     say(`${n} output hook(s) on ${ents.length} entit(ies) named ${w[0]}`);
 });
 
-Instance.OnActivate(() => say("ready (dw_find, dw_class, dw_watch, dw_rel, dw_io)"));
+Instance.OnActivate(() => say("ready (dw_find, dw_class, dw_watch, dw_rel, dw_io, dw_player)"));
 // a round restart makes new entities: watches find them again by name; output hooks were on the old ones
 Instance.OnRoundStart(() => {
     for (const W of watches.values()) W.last.clear();
-    if (watches.size) {
+    if (watches.size || pw) {
         thinking = false;
         startThink();
     }

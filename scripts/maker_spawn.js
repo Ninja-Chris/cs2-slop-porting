@@ -16,17 +16,39 @@
 // Console (sv_cheats 1): ms_log 0|1.
 
 import { Instance } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 
 /** "maker name|template name" */
 const PAIRS = /*MS_PAIRS_BEGIN*/[]/*MS_PAIRS_END*/;
 
 let LOG = 0;
-const say = (s) => Instance.Msg(`[maker_spawn] ${s}`);
+const say = (s) => csApi.Msg(`[maker_spawn] ${s}`);
 const f0 = (v) => `${v.x.toFixed(0)} ${v.y.toFixed(0)} ${v.z.toFixed(0)}`;
 
 function spawn(maker, template) {
-    const makers = Instance.FindEntitiesByName(maker).filter((e) => e && e.IsValid());
-    const templates = Instance.FindEntitiesByName(template).filter((e) => e && e.IsValid() && typeof e.ForceSpawn === "function");
+    const makers = csApi.FindEntitiesByName(maker).filter((e) => e && e.IsValid());
+    const templates = csApi.FindEntitiesByName(template).filter((e) => e && e.IsValid() && typeof e.ForceSpawn === "function");
     if (!makers.length || !templates.length) {
         say(`ms_${maker}: ${makers.length ? "" : "no maker"}${!makers.length && !templates.length ? ", " : ""}${templates.length ? "" : "no point_template " + template}`);
         return;
@@ -60,8 +82,8 @@ for (const p of PAIRS) {
 }
 Instance.OnActivate(() => say(`on: ${PAIRS.length} maker(s)`));
 
-if (typeof Instance.RegisterCheatCommand === "function") {
-    Instance.RegisterCheatCommand("ms_log", (a) => {
+if (typeof csApi.RegisterCheatCommand === "function") {
+    csApi.RegisterCheatCommand("ms_log", (a) => {
         LOG = Number(String(a === undefined ? "" : a).trim()) ? 1 : 0;
         say(`log ${LOG}`);
     });

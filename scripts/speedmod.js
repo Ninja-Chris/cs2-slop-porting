@@ -29,6 +29,28 @@
 // Console (sv_cheats 1): spd_set <k> [nojump] (every player), spd_log 0|1 (a line per tick for slot 0 while it has a speed).
 
 import { Instance, CSInputs } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -50,7 +72,7 @@ const VERSION = "2026-11-23b (wall clip only past the wall, measured gain)";
 
 const V = (x, y, z) => ({ x, y, z });
 const f1 = (x) => x.toFixed(1);
-const say = (s) => Instance.Msg("speedmod: " + s);
+const say = (s) => csApi.Msg("speedmod: " + s);
 const FRICTION = 5.2, STOP = 80, ACCEL = 5.5;   // sv_friction, sv_stopspeed, sv_accelerate (CS:GO and CS2 defaults)
 const WALK_FACTOR = 0.52, DUCK_FACTOR = 0.34;
 // run speed of the weapon in hand (CS:GO's; the knife and anything not listed: 250)
@@ -266,7 +288,7 @@ for (const name of names) {
         if (pawn && pawn.IsAlive()) setSpeed(pawn, k, nojump, name);
     });
 }
-Instance.RegisterCheatCommand("spd_set", (a) => {
+csApi.RegisterCheatCommand("spd_set", (a) => {
     const w = String(a === undefined ? "" : a).trim().split(/\s+/);
     const k = Number(w[0]);
     if (!Number.isFinite(k)) return say("spd_set <speed> [nojump]");
@@ -276,7 +298,7 @@ Instance.RegisterCheatCommand("spd_set", (a) => {
         if (pawn && pawn.IsValid() && pawn.IsAlive()) setSpeed(pawn, k, w[1] === "nojump", "spd_set");
     }
 });
-Instance.RegisterCheatCommand("spd_log", (a) => {
+csApi.RegisterCheatCommand("spd_log", (a) => {
     LOG = String(a).trim() === "1" ? 1 : 0;
     const now = Instance.GetGameTime();
     say(`${VERSION}: log ${LOG}; ${st.size} player(s) with a speed; think last ran ${lastThink < 0 ? "never" : (now - lastThink).toFixed(2) + " s ago"}`);

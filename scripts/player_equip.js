@@ -8,10 +8,11 @@
 //         anything else: with "Only Strip Same Weapon Type" (4) the player's primary / secondary in that slot goes first; then it is given
 //         and N rounds of its ammo are added
 //     - TriggerForActivatedPlayer <weapon> gives only that weapon; TriggerForAllPlayers gives every player
-//   Player spawn: every game_player_equip without "Use Only" (1) equips each player on a team, in map order (and the default loadout is
-//   not given). Without "Strip First" players kept what they had, so survivors carried the last round's guns: the server plugin
-//   game_player_equip.sp (Mitch) gave every equip without "Use Only" "Strip First", and that fixed behaviour is what this does (at spawn
-//   always; when fired too unless the converter's EQUIP_PLUGIN_STRIP_ON_USE is off).
+//   Player spawn (CCSGameRules::PlayerSpawn, read again 2026-11-27): with any game_player_equip without "Use Only" (1) in the map the
+//   default loadout is not given at all (knife included); each of them equips the player, in map order, and only one with "Strip
+//   First" takes what he has. Without it players keep what they carry, so survivors bring the last round's guns: the server plugin
+//   game_player_equip.sp (Mitch) made every equip without "Use Only" strip first. That plugin's behaviour is only done when the
+//   converter's EQUIP_PLUGIN_STRIP is on (ps 1 in the data); otherwise the map's own flags decide, as in CS:GO itself.
 //   player_weaponstrip: Strip / StripWeaponsAndSuit take every weapon from the activator.
 // What CS2 does (CS2 server.dll): at spawn it still strips with "Strip First" and skips the default loadout, but it never gives the
 // spawn equips' weapons; a fired equip gives a gun the player already has again (they stack); player_weaponstrip is gone.
@@ -33,6 +34,28 @@
 // Console (sv_cheats 1): eq_log 0|1.
 
 import { Instance, CSGearSlot } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -52,7 +75,7 @@ const ROLE = /*EQ_ROLE*/"equip"/*EQ_ROLE_END*/;          // "equip": one equip's
 const DATA = /*EQ_DATA_BEGIN*/{}/*EQ_DATA_END*/;
 
 let LOG = 0;
-const say = (s) => Instance.Msg(`[player_equip] ${s}`);
+const say = (s) => csApi.Msg(`[player_equip] ${s}`);
 function mapData() {
     let name = "";
     try {
@@ -91,17 +114,44 @@ function addAmmo(pawn, name, ammo) {
     w.SetReserveAmmo(Math.min(w.GetReserveAmmo() + ammo, max > 0 ? max : w.GetReserveAmmo() + ammo));
 }
 
+const STRIP_SLOTS = [CSGearSlot.KNIFE, CSGearSlot.PISTOL, CSGearSlot.RIFLE, CSGearSlot.GRENADES, CSGearSlot.C4].filter((x) => x !== undefined);
+const restrip = [];                   // { pawn, held: weapons he had when stripped, at: game time of the strip }
+function restripThink() {
+    const now = Instance.GetGameTime();
+    for (let i = restrip.length - 1; i >= 0; i--) {
+        const r = restrip[i];
+        if (now <= r.at) continue;                                   // not before the next tick
+        restrip.splice(i, 1);
+        if (!alivePawn(r.pawn)) continue;
+        for (const w of r.held) {
+            try {
+                if (w && w.IsValid() && w.GetOwner() === r.pawn) r.pawn.DestroyWeapon(w);
+            } catch (e) { /* gone already */ }
+        }
+    }
+    if (restrip.length) Instance.SetNextThink(now);
+}
+
 /** CGamePlayerEquip::EquipPlayer, with the plugin's strip for equips CS:GO ran at spawn (the converter set flag 2 for them) */
 function equip(E, pawn, only, atSpawn) {
     if (!alivePawn(pawn)) return;
     if (E.kind === "strip") {
+        // DestroyWeapons leaves a weapon the player was given earlier in the same tick (a knife equip on the way into the strip
+        // trigger: mg_divine's sr_once, the knife stayed). What he holds now is taken again on the next tick; what he is given after
+        // this strip is not in that list and stays, as in CS:GO
+        const held = STRIP_SLOTS.map((sl) => pawn.FindWeaponBySlot(sl)).filter((w) => w && w.IsValid());
         pawn.DestroyWeapons();
+        if (held.length && ROLE === "equip") {
+            restrip.push({ pawn, held, at: Instance.GetGameTime() });
+            setThinkOnce(restripThink);
+            Instance.SetNextThink(Instance.GetGameTime());
+        }
         if (LOG) say(`${E.n || "strip"}: stripped`);
         return;
     }
-    // at spawn always (the game_player_equip.sp plugin). The weapons DestroyWeapons removes still count as held until the next tick,
-    // so after a strip nothing is "already held" (a strip-first knife equip gave no knife: FindWeaponBySlot still found the old one)
-    const stripped = !!(E.sf & 2 || atSpawn);
+    // The weapons DestroyWeapons removes still count as held until the next tick, so after a strip nothing is "already held" (a
+    // strip-first knife equip gave no knife: FindWeaponBySlot still found the old one)
+    const stripped = !!(E.sf & 2 || (atSpawn && E.ps));
     if (stripped) pawn.DestroyWeapons();
     const list = only ? [[only, E.w.length ? E.w[0][1] : 0]] : E.w;
     const got = [];
@@ -141,16 +191,20 @@ function equip(E, pawn, only, atSpawn) {
     if (LOG) say(`${E.n || "equip"} -> ${got.join(", ") || "nothing new"}`);
 }
 
-/** the spawn equips one after another, worked out first and applied once. Each strips first at spawn (the plugin), so CS:GO ended
- *  with the last one's weapons (plus any armour). Applied one by one in one tick it went wrong: DestroyWeapons doesn't remove a weapon
- *  given in the same tick, and the weapons it removes still count as held until the next tick, so mg_mario_party's thwomp_knifes knife
- *  survived the strip-all equip that runs after it (in game: "thwomp_knifes -> weapon_knife", then the strip, and a knife at spawn). */
+/** the spawn equips one after another, worked out first and applied once. One that strips first (its flag, or the plugin's strip: ps)
+ *  drops what the equips before it gave, so CS:GO ended with the weapons from the last stripping equip on (plus any armour). Applied
+ *  one by one in one tick it went wrong: DestroyWeapons doesn't remove a weapon given in the same tick, and the weapons it removes
+ *  still count as held until the next tick, so mg_mario_party's thwomp_knifes knife survived the strip-all equip that runs after it.
+ *  With no stripping equip the player keeps what he has and is only given what he lacks. */
 function spawnEquip(pawn, list) {
     if (!alivePawn(pawn) || !list.length) return;
     let plan = [];
-    let armor = 0, helmet = false;
+    let armor = 0, helmet = false, strip = false;
     for (const E of list) {
-        plan = [];                                                  // every spawn equip strips first (E.kind "strip" too)
+        if (E.kind === "strip" || E.sf & 2 || E.ps) {
+            plan = [];
+            strip = true;
+        }
         if (E.kind === "strip") continue;
         for (const [name, ammo] of E.w) {
             if (name === "item_kevlar" || name === "item_assaultsuit" || name === "item_heavyassaultsuit") {
@@ -163,18 +217,30 @@ function spawnEquip(pawn, list) {
             plan.push([name, ammo]);
         }
     }
-    pawn.DestroyWeapons();
+    if (strip) pawn.DestroyWeapons();
     if (armor && pawn.GetArmor() < armor) pawn.SetArmor(armor);
     if (helmet) pawn.SetHasHelmet(true);
+    const got = [];
     for (const [name, ammo] of plan) {
-        pawn.GiveNamedItem(name);
+        const has = strip ? false : isKnife(name) ? !!pawn.FindWeaponBySlot(CSGearSlot.KNIFE) : !!pawn.FindWeapon(name);
+        if (!has) {
+            pawn.GiveNamedItem(name);
+            got.push(name);
+        }
         if (!GRENADES.has(name) && !isKnife(name)) addAmmo(pawn, name, ammo);
     }
-    if (LOG) say(`spawn (${list.map((E) => E.n || E.kind).join(", ")}) -> ${plan.map(([n]) => n).join(", ") || "nothing"}${armor ? " + armour" : ""}`);
+    // kn: the player keeps a knife. The default-melee cvar alone gave none on a map with spawn equips (ba_jail_ds_dom, the cvar
+    // was set to weapon_knife and players still spawned without one), so the knife is handed out here when the pawn has none.
+    if (list.some((E) => E.kn) && !got.some(isKnife) && (strip || !pawn.FindWeaponBySlot(CSGearSlot.KNIFE))) {
+        const kn = pawn.GetTeamNumber() === 2 ? "weapon_knife_t" : "weapon_knife";
+        pawn.GiveNamedItem(kn);
+        got.push(kn);
+    }
+    if (LOG) say(`spawn (${list.map((E) => E.n || E.kind).join(", ")})${strip ? " stripped" : ""} -> ${got.join(", ") || "nothing new"}${armor ? " + armour" : ""}`);
 }
 
 function allPawns() {
-    return Instance.FindEntitiesByClass("player").map(toPawn).filter(alivePawn);
+    return csApi.FindEntitiesByClass("player").map(toPawn).filter(alivePawn);
 }
 
 if (ROLE === "equip") {
@@ -214,9 +280,12 @@ if (ROLE === "equip") {
     function scanNamed() {
         const have = new Set(named.map((t) => t.ent));
         for (const d of NAMED) {
-            for (const ent of Instance.FindEntitiesByName(d.n)) {
-                if (!ent || !ent.IsValid() || have.has(ent) || ent.GetClassName() !== d.c) continue;
-                named.push({ n: d.n, c: d.c, ent, pos: ent.GetAbsOrigin() });
+            // by class, not by name: a point_template's copies carry the name with "&<number>" behind it
+            for (const ent of csApi.FindEntitiesByClass(d.c)) {
+                if (!ent || !ent.IsValid() || have.has(ent)) continue;
+                const nm = ent.GetEntityName();
+                if (nm !== d.n && !nm.startsWith(d.n + "&")) continue;
+                named.push({ n: nm, c: d.c, ent, pos: ent.GetAbsOrigin(), mm: d.mm || [], sfx: nm.slice(d.n.length) });
                 have.add(ent);
             }
         }
@@ -224,6 +293,8 @@ if (ROLE === "equip") {
     function track() {
         for (const t of named) if (t.ent && t.ent.IsValid()) t.pos = t.ent.GetAbsOrigin();
     }
+    let heldSeq = 0;
+    const renames = [];                   // { ent, name, at }: weapons to give their real name back
     Instance.OnWeaponPickup(({ weapon }) => {
         if (!weapon || !weapon.IsValid()) return;
         let t = named.find((x) => x.ent === weapon);
@@ -232,7 +303,13 @@ if (ROLE === "equip") {
             const at = owner && owner.IsValid() ? owner.GetAbsOrigin() : weapon.GetAbsOrigin();
             let best, bd = 200 * 200;
             for (const x of named) {
-                if (x.c !== weapon.GetClassName() || (x.ent && x.ent.IsValid())) continue;
+                if (x.c !== weapon.GetClassName()) continue;
+                // the map's weapon is gone, or still there this tick but in nobody's hands (CS2 can hand the player a new entity and
+                // remove the map's one afterwards: waiting for it to be gone left the new one unnamed)
+                if (x.ent && x.ent.IsValid()) {
+                    const ow = typeof x.ent.GetOwner === "function" ? x.ent.GetOwner() : undefined;
+                    if (ow && ow.IsValid() && ow !== owner) continue;
+                }
                 const d = dist2(x.pos, at);
                 if (d < bd) {
                     bd = d;
@@ -245,6 +322,18 @@ if (ROLE === "equip") {
         if (t && weapon.GetEntityName() !== t.n) {
             weapon.SetEntityName(t.n);
             if (LOG) say(`picked up ${t.c}: name ${t.n} kept`);
+        }
+        // a logic_measure_movement following this weapon holds the entity it found at spawn: pointed at the weapon again (CS:GO's
+        // kept following it in the player's hands; mg_divine's deag knives move a particle with their carrier)
+        // By a name of its own for that moment: the weapon's real name can be on two entities by now (the pickup's own output often
+        // spawns the next copy from a point_template, mg_divine's respawn3), and the logic took whichever came first, the new one
+        // lying on the floor. The real name is put back a moment later (retarget, in think).
+        if (t && t.mm.length) {
+            const tmp = `${t.n}__held${++heldSeq}`;
+            weapon.SetEntityName(tmp);
+            for (const mm of t.mm) csApi.EntFireAtName({ name: mm + t.sfx, input: "SetMeasureTarget", value: tmp });
+            renames.push({ ent: weapon, name: t.n, at: Instance.GetGameTime() + 0.1 });
+            if (LOG) say(`picked up ${t.n}: ${t.mm.map((x) => x + t.sfx).join(", ")} pointed at it`);
         }
     });
     Instance.OnPlayerReset(({ player }) => {
@@ -259,13 +348,18 @@ if (ROLE === "equip") {
             due.delete(pawn);
             if (!alivePawn(pawn) || pawn.GetTeamNumber() <= 1) continue;
             // a named spawn equip that was killed no longer equips (CS:GO looked them up each spawn)
-            spawnEquip(pawn, SPAWN.filter((E) => !E.n || Instance.FindEntitiesByName(E.n).some((x) => x && x.IsValid())));
+            spawnEquip(pawn, SPAWN.filter((E) => !E.n || csApi.FindEntitiesByName(E.n).some((x) => x && x.IsValid())));
         }
         if (now >= nextScan) {
             nextScan = now + 1.0;
             if (NAMED.length) scanNamed();
         }
         if (NAMED.length) track();
+        for (let i = renames.length - 1; i >= 0; i--) {
+            if (now < renames[i].at) continue;
+            const r = renames.splice(i, 1)[0];
+            if (r.ent && r.ent.IsValid()) r.ent.SetEntityName(r.name);
+        }
     }
     // CS:GO gave no default loadout to a map with spawn equips, knife included. CS2 still gives the default knife with the stand-in
     // equip in place (reported in game on mg_mario_party; skink52's port clears these too), so the map's spawn equips clear CS2's
@@ -273,8 +367,15 @@ if (ROLE === "equip") {
     const NO_DEFAULT_LOADOUT = ["mp_t_default_melee", "mp_ct_default_melee", "mp_t_default_secondary", "mp_ct_default_secondary",
                                 "mp_t_default_primary", "mp_ct_default_primary", "mp_t_default_grenades", "mp_ct_default_grenades"];
     function noDefaultLoadout() {
-        if (!SPAWN.length || typeof Instance.ServerCommand !== "function") return;
-        for (const cvar of NO_DEFAULT_LOADOUT) Instance.ServerCommand(`${cvar} ""`);
+        if (!SPAWN.length || typeof csApi.ServerCommand !== "function") return;
+        // kn (the converter's EQUIP_SPAWN_KNIFE): the default knife stays (stock CS:GO gave none, the servers these maps ran on did)
+        // The cvars outlive the map: a server that ran an earlier version of this script (or another map's) can still have the melee
+        // ones empty, and then nobody gets a knife (ba_jail_ds_dom). So with kn they are set, not just left alone.
+        const keepKnife = SPAWN.some((E) => E.kn);
+        for (const cvar of NO_DEFAULT_LOADOUT) {
+            if (keepKnife && cvar.endsWith("_melee")) csApi.ServerCommand(`${cvar} "${cvar.startsWith("mp_t_") ? "weapon_knife_t" : "weapon_knife"}"`);
+            else csApi.ServerCommand(`${cvar} ""`);
+        }
     }
     function start(why) {
         noDefaultLoadout();
@@ -287,8 +388,8 @@ if (ROLE === "equip") {
     Instance.OnActivate(() => start("on"));
     Instance.OnRoundStart(() => start("round start"));
     if (typeof Instance.OnScriptReload === "function") Instance.OnScriptReload({ after: () => start("reloaded") });
-    if (typeof Instance.RegisterCheatCommand === "function") {
-        Instance.RegisterCheatCommand("eq_log", (a) => {
+    if (typeof csApi.RegisterCheatCommand === "function") {
+        csApi.RegisterCheatCommand("eq_log", (a) => {
             LOG = Number(String(a === undefined ? "" : a).trim()) ? 1 : 0;
             say(`log ${LOG}`);
         });

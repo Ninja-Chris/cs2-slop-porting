@@ -72,6 +72,28 @@
 
 import { Instance, CSPlayerPawn, CSPlayerController, CSInputs, CSMoveType } from "cs_script/point_script";
 import * as PS from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -121,7 +143,7 @@ const mul = (a, k) => V(a.x * k, a.y * k, a.z * k);
 const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
 const len = (a) => Math.hypot(a.x, a.y, a.z);
 const f1 = (x) => x.toFixed(1);
-const say = (s) => Instance.Msg("trigger_push: " + s);
+const say = (s) => csApi.Msg("trigger_push: " + s);
 let tick = 0;
 
 // Source AngleMatrix: columns = forward, left, up of (pitch, yaw, roll)
@@ -287,8 +309,8 @@ function hook(ent) {
                 fall: d.of ? d.ft : undefined, box: d.b && !d.p && !turned ? d.b : null, used: false,
                 inside: new Set(), fresh: new Set(), brief: new Set(), things: new Set(), tFresh: new Set(), tBrief: new Set() };
     zones.set(ent, Z);
-    const a = Instance.ConnectOutput(ent, "OnStartTouch", ({ activator }) => touch(Z, activator, true));
-    const b = Instance.ConnectOutput(ent, "OnEndTouch", ({ activator }) => touch(Z, activator, false));
+    const a = csApi.ConnectOutput(ent, "OnStartTouch", ({ activator }) => touch(Z, activator, true));
+    const b = csApi.ConnectOutput(ent, "OnEndTouch", ({ activator }) => touch(Z, activator, false));
     for (const id of [a, b]) if (id !== undefined) conns.push(id);
     return Z;
 }
@@ -298,7 +320,7 @@ function scan() {
     for (const ent of [...zones.keys()]) if (!ent.IsValid()) zones.delete(ent);
     if (!BY_NAME.size) return [];
     const free = new Set(zones.keys()), todo = [], added = [];
-    for (const ent of Instance.FindEntitiesByClass("trigger_multiple")) {
+    for (const ent of csApi.FindEntitiesByClass("trigger_multiple")) {
         if (!ent.IsValid() || !BY_NAME.has(baseName(ent.GetEntityName()))) continue;
         if (free.has(ent)) free.delete(ent);
         else todo.push(ent);
@@ -317,7 +339,7 @@ function scan() {
 }
 const describe = (Z) => `${Z.name} (${Z.speed}${Z.once ? " once" : ""}${Z.realMass ? " mass" : ""}${Z.fall !== undefined ? ` fall<=${Z.fall}` : ""})`;
 function hookAll() {
-    for (const id of conns) Instance.DisconnectOutput(id);
+    for (const id of conns) csApi.DisconnectOutput(id);
     conns = [];
     zones = new Map();
     usedEntries.clear();
@@ -398,19 +420,20 @@ for (const [input, list] of Object.entries((MD && MD.i) || {})) {
 const st = new Map();
 
 // move the player by d, sliding along what it hits; on the ground also step up (StepMove) and stay on the ground (StayOnGround)
-function slide(pawn, p, d) {
+function slide(pawn, p, d, hits) {
     for (let i = 0; i < 3 && Math.abs(d.x) + Math.abs(d.y) + Math.abs(d.z) > 0.01; i++) {
         const tr = Instance.TracePlayer({ start: p, end: add(p, d), player: pawn });
         if (tr.startedInSolid) break;
         p = tr.end;
         if (!tr.didHit) break;
+        if (hits) hits.push(tr.normal);
         const left = mul(d, 1 - tr.fraction);
         d = sub(left, mul(tr.normal, dot(left, tr.normal)));
     }
     return p;
 }
-function walk(pawn, start, d, ground) {
-    let p = slide(pawn, start, d);
+function walk(pawn, start, d, ground, hits) {
+    let p = slide(pawn, start, d, hits);
     if (!ground) return p;
     const got = Math.hypot(p.x - start.x, p.y - start.y);
     if (got < Math.hypot(d.x, d.y) - 0.01) {
@@ -421,7 +444,13 @@ function walk(pawn, start, d, ground) {
         }
     }
     const dn = Instance.TracePlayer({ start: p, end: sub(p, V(0, 0, STEP)), player: pawn });
-    if (dn.didHit && !dn.startedInSolid && dn.normal.z >= 0.7) p = dn.end;
+    if (dn.didHit && !dn.startedInSolid && dn.normal.z >= 0.7) {
+        p = dn.end;
+        // the slope the player ends up standing on. A player already resting on a ramp starts each trace touching it, so the slide
+        // above reports no hit and the move goes up by the step instead (in-game log 2026-11-26, mg_arcs cannonsurf_cannonz: 20 units
+        // up a tick, no ramp seen, shot out flat): the ramp is taken from the ground under the player
+        if (hits && dn.normal.z < 0.999 && p.z > start.z + 0.01) hits.push(dn.normal);
+    }
     return p;
 }
 // a player clearly outside a push's box (48 units to spare) whose end touch never came
@@ -679,9 +708,29 @@ function work() {
             S.pre = { x: w.x * p, y: w.y * p };
         }
         const d = V(fix.x + (inVel ? 0 : push.x * dt), fix.y + (inVel ? 0 : push.y * dt), fix.z);
+        const hits = [];
         if (Math.abs(d.x) + Math.abs(d.y) + Math.abs(d.z) > 1e-6) {
-            pos = inVel ? slide(pawn, pos || o, d) : walk(pawn, pos || o, d, ground && !lifted);
+            pos = inVel ? slide(pawn, pos || o, d) : walk(pawn, pos || o, d, ground && !lifted, hits);
             if (!inVel && (push.x || push.y)) note += " moved";
+        }
+        // CS:GO's WalkMove moved the player with velocity + base velocity, clipping that against what it ran into (TryPlayerMove), and
+        // then took the base velocity out again: pushed up a ramp (a cannon's barrel) the clip turns part of the push into upward
+        // velocity of the player's own, which leaves the ground (over 140 u/s up) and keeps it after the push: the launch. Moving the
+        // player by position alone lost it (mg_arcs cannonsurf_cannonz shot players out flat and down). Same here, when a surface the
+        // move slid along turned it upward
+        if (!inVel && hits.length && (push.x || push.y)) {
+            let vt = V(own.x + push.x, own.y + push.y, 0);
+            for (const nh of hits) {
+                const b = dot(vt, nh);
+                if (b < 0) vt = sub(vt, mul(nh, b));
+            }
+            // (CS:GO stayed on the ground, its upward speed dropped, unless that speed was over 140: CategorizePosition)
+            if (vt.z > 140) {
+                own.x = vt.x - push.x;
+                own.y = vt.y - push.y;
+                own.z = Math.max(own.z, vt.z);
+                note += ` ramp vz=${f1(vt.z)}`;
+            }
         }
         const nv = V(own.x + S.carry.x + S.pre.x, own.y + S.carry.y + S.pre.y, own.z);
         S.air = airPush ? { set: nv, own: V(own.x, own.y, 0) } : null;
@@ -725,42 +774,42 @@ function think() {
 }
 
 const arg = (a) => String(a === undefined ? "" : a).trim();
-Instance.RegisterCheatCommand("tp_mode", (a) => {
+csApi.RegisterCheatCommand("tp_mode", (a) => {
     if (["hybrid", "position", "velocity"].includes(arg(a))) MODE = arg(a);
     say("mode " + MODE);
 });
-Instance.RegisterCheatCommand("tp_lift", (a) => {
+csApi.RegisterCheatCommand("tp_lift", (a) => {
     if (arg(a) && Number.isFinite(Number(arg(a)))) LIFT = Math.max(0, Number(arg(a)));
     say("lift " + LIFT);
 });
-Instance.RegisterCheatCommand("tp_lag", (a) => {
+csApi.RegisterCheatCommand("tp_lag", (a) => {
     if (arg(a)) LAG = arg(a) === "0" ? 0 : 1;
     say("lag " + LAG);
 });
-Instance.RegisterCheatCommand("tp_air", (a) => {
+csApi.RegisterCheatCommand("tp_air", (a) => {
     if (arg(a)) AIR_ACCEL_FIX = arg(a) !== "0";
     say(`air acceleration fix ${AIR_ACCEL_FIX ? "on" : "off"}` + airInfo());
 });
-Instance.RegisterCheatCommand("tp_on", (a) => {
+csApi.RegisterCheatCommand("tp_on", (a) => {
     if (arg(a)) ON = arg(a) !== "0";
     say("script pushing " + (ON ? "on" : "off"));
 });
-Instance.RegisterCheatCommand("tp_log", (a) => {
+csApi.RegisterCheatCommand("tp_log", (a) => {
     if (arg(a)) LOG = Number(arg(a)) || 0;
     say("log " + LOG);
 });
-Instance.RegisterCheatCommand("tp_list", () => {
+csApi.RegisterCheatCommand("tp_list", () => {
     say(`${zones.size} push(es) hooked, ${ENTRIES.length} in the data: ` + [...zones.values()].map(describe).join(", "));
 });
-Instance.RegisterCheatCommand("tp_mass", (a) => {
+csApi.RegisterCheatCommand("tp_mass", (a) => {
     if (Number(arg(a)) > 0) MASS = Number(arg(a));
     say("mass for props with none in their name or the converter's tables: " + MASS);
 });
-Instance.RegisterCheatCommand("tp_cap", (a) => {
+csApi.RegisterCheatCommand("tp_cap", (a) => {
     if (arg(a) && Number.isFinite(Number(arg(a)))) PROP_MAX_SPEED = Math.max(0, Number(arg(a)));
     say("fastest a push makes a physics object go: " + (PROP_MAX_SPEED > 0 ? PROP_MAX_SPEED : "no limit"));
 });
-Instance.RegisterCheatCommand("tp_set", (a) => {
+csApi.RegisterCheatCommand("tp_set", (a) => {
     const w = arg(a).split(/\s+/);
     const Zs = [...zones.values()].filter((Z) => Z.ent.IsValid() && Z.name.toLowerCase() === (w[0] || "").toLowerCase());
     if (!Zs.length || !Number.isFinite(Number(w[1]))) return say("tp_set <trigger name> <speed> [<pitch> <yaw>]");

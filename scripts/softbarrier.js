@@ -20,6 +20,28 @@
 // Console (sv_cheats 1): sb_list (the barriers hooked), sb_log 0|1 (a line per touch and per slowed tick), sb_on 0|1.
 
 import { Instance, CSMoveType } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -58,7 +80,7 @@ const baseName = (n) => String(n || "").replace(/&\d+$/, "").toLowerCase();   //
 const NAMES = new Set(ENTRIES.map((d) => d.n.toLowerCase()));
 
 const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
-const say = (s) => Instance.Msg(`[softbarrier] ${s}`);
+const say = (s) => csApi.Msg(`[softbarrier] ${s}`);
 
 let zones = new Map();      // trigger entity -> { ent, d (entry), inside: Set of pawns }
 let conns = [];
@@ -91,8 +113,8 @@ function hook(ent) {
     if (!d) return undefined;
     const Z = { ent, d, inside: new Set() };
     zones.set(ent, Z);
-    const a = Instance.ConnectOutput(ent, "OnStartTouch", ({ activator }) => touch(Z, activator, true));
-    const b = Instance.ConnectOutput(ent, "OnEndTouch", ({ activator }) => touch(Z, activator, false));
+    const a = csApi.ConnectOutput(ent, "OnStartTouch", ({ activator }) => touch(Z, activator, true));
+    const b = csApi.ConnectOutput(ent, "OnEndTouch", ({ activator }) => touch(Z, activator, false));
     for (const id of [a, b]) if (id !== undefined) conns.push(id);
     return Z;
 }
@@ -101,7 +123,7 @@ function scan() {
     for (const ent of [...zones.keys()]) if (!ent.IsValid()) zones.delete(ent);
     if (!NAMES.size) return 0;
     let added = 0;
-    for (const ent of Instance.FindEntitiesByClass("trigger_multiple")) {
+    for (const ent of csApi.FindEntitiesByClass("trigger_multiple")) {
         if (!ent.IsValid() || zones.has(ent) || !NAMES.has(baseName(ent.GetEntityName()))) continue;
         if (hook(ent)) added++;
     }
@@ -163,7 +185,7 @@ function think() {
 }
 
 function start(why) {
-    for (const id of conns) Instance.DisconnectOutput(id);
+    for (const id of conns) csApi.DisconnectOutput(id);
     conns = [];
     zones = new Map();
     scan();
@@ -178,7 +200,7 @@ if (typeof Instance.OnScriptReload === "function") Instance.OnScriptReload({ aft
 Instance.OnScriptInput("sb_rescan", () => scan());
 
 const arg = (a) => String(a === undefined ? "" : a).trim();
-const cmd = (name, fn) => (typeof Instance.RegisterCheatCommand === "function" ? Instance.RegisterCheatCommand(name, fn) : undefined);
+const cmd = (name, fn) => (typeof csApi.RegisterCheatCommand === "function" ? csApi.RegisterCheatCommand(name, fn) : undefined);
 cmd("sb_list", () => {
     for (const Z of zones.values()) say(`${Z.ent.GetEntityName()}: front ${Z.d.f.join(" ")}, back ${Z.d.b.join(" ")}, ${Z.inside.size} inside`);
     say(`${zones.size} hooked`);

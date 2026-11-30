@@ -51,6 +51,28 @@
 // Written against Valve's point_script.d.ts and checked with a stand-in engine only. Not run in CS2.
 
 import { Instance, CSMoveType } from "cs_script/point_script";
+import * as CS_API from "cs_script/point_script";
+// Valve's point_script.d.ts marks Instance.Msg, FindEntitiesByName / Class, EntFireAtName, ConnectOutput, RegisterCheatCommand,
+// ServerCommand ... as "will be removed in a future update". While the game still has them they are called exactly as before; once
+// it does not, the same calls go to their replacements (Console, Entities, OnModifyPlayerDamage), so the script keeps working.
+const csApi = (() => {
+    const I = /** @type {any} */ (Instance), C = /** @type {any} */ (CS_API).Console, E = /** @type {any} */ (CS_API).Entities;
+    const old = (n) => typeof I[n] === "function";
+    const con = (n) => (old(n) ? (...a) => I[n](...a) : C && typeof C[n] === "function" ? (...a) => C[n](...a) : undefined);
+    return {
+        Msg: old("Msg") ? (t) => I.Msg(t) : (t) => C.Log(t),
+        ClientCommand: con("ClientCommand"),
+        ServerCommand: con("ServerCommand"),
+        RegisterCheatCommand: con("RegisterCheatCommand"),
+        FindEntitiesByName: old("FindEntitiesByName") ? (n) => I.FindEntitiesByName(n) : (n) => E.FindByName(n),
+        FindEntitiesByClass: old("FindEntitiesByClass") ? (c) => I.FindEntitiesByClass(c) : (c) => E.FindByClass(c),
+        FindEntityByName: old("FindEntityByName") ? (n) => I.FindEntityByName(n) : (n) => E.FindByName(n)[0],
+        EntFireAtName: old("EntFireAtName") ? (cfg) => I.EntFireAtName(cfg) : (cfg) => E.FireInput(cfg),
+        ConnectOutput: old("ConnectOutput") ? (target, output, callback) => I.ConnectOutput(target, output, callback) : (target, output, callback) => E.ConnectOutput({ target, output, callback }),
+        DisconnectOutput: old("DisconnectOutput") ? (id) => I.DisconnectOutput(id) : (id) => E.DisconnectOutput(id),
+        OnBeforePlayerDamage: old("OnBeforePlayerDamage") ? (f) => I.OnBeforePlayerDamage(f) : (f) => I.OnModifyPlayerDamage(f),
+    };
+})();
 // CS2 now refuses a second SetThink ("Callback \"Think\" already registered"): the think is set once (a script reload re-runs
 // this file, so it is set again then)
 let thinkSetTo = null;
@@ -203,7 +225,7 @@ function fire(caller, pawn) {
     if (!allowed(r, pawn, now, key)) return;
     lastUse.set(key, now);
     const v = compute(r, pawn, caller, 1, false);
-    if (DEBUG) Instance.Msg(`${name}: slot ${slot} ${JSON.stringify(pawn.GetAbsVelocity())} -> ${JSON.stringify(v)}`);
+    if (DEBUG) csApi.Msg(`${name}: slot ${slot} ${JSON.stringify(pawn.GetAbsVelocity())} -> ${JSON.stringify(v)}`);
     push(pawn, v);
 }
 
@@ -241,7 +263,7 @@ function setGravity(pawn, g) {
     if (g === 0) g = 1; // StartGravity: a gravity of 0 is read as 1
     if (g === 1) gravityBySlot.delete(slot);
     else gravityBySlot.set(slot, g);
-    if (DEBUG) Instance.Msg(`gravity: slot ${slot} -> ${g}`);
+    if (DEBUG) csApi.Msg(`gravity: slot ${slot} -> ${g}`);
 }
 
 function gravityTick(dt) {
@@ -315,7 +337,7 @@ let conns = [];
 let hooked = []; // vel_ triggers hooked so far
 let nextScan = 0;
 function hookAll() {
-    for (const id of conns) Instance.DisconnectOutput(id);
+    for (const id of conns) csApi.DisconnectOutput(id);
     conns = [];
     hooked = [];
     holds.clear();
@@ -326,14 +348,14 @@ function hookNew() {
     if (!AUTO_HOOK) return;
     hooked = hooked.filter((e) => e.IsValid());
     for (const cls of TRIGGER_CLASSES) {
-        for (const ent of Instance.FindEntitiesByClass(cls)) {
+        for (const ent of csApi.FindEntitiesByClass(cls)) {
             const r = ent.IsValid() ? recipe(ent.GetEntityName()) : null;
             if (!r || hooked.some((h) => sameEnt(h, ent))) continue;
             hooked.push(ent);
-            const a = Instance.ConnectOutput(ent, "OnStartTouch", (d) => fire(ent, toPawn(d.activator) || toPawn(d.caller)));
+            const a = csApi.ConnectOutput(ent, "OnStartTouch", (d) => fire(ent, toPawn(d.activator) || toPawn(d.caller)));
             if (a !== undefined) conns.push(a);
             if (r.hold) {
-                const b = Instance.ConnectOutput(ent, "OnEndTouch", (d) => endHold(ent, toPawn(d.activator) || toPawn(d.caller)));
+                const b = csApi.ConnectOutput(ent, "OnEndTouch", (d) => endHold(ent, toPawn(d.activator) || toPawn(d.caller)));
                 if (b !== undefined) conns.push(b);
             }
         }
