@@ -91,7 +91,9 @@
 #     BRUSH_RENDER_CLASSES (every run, or once per entity with BRUSH_RENDER_ONCE), and every brush entity's meshes given the entity's Cast Shadows value.
 #   - water (WATER_VOLUMES): Source1 water the importer left as world geometry -> func_water; func_water_analog -> func_water (moving ones carried by a func_movelinear); Source1 water
 #     materials become CS2 water materials of their own at the same path (WATER_CONVERT; WATER_MATERIAL_MAP swaps them if you list them, one that cannot be converted is flagged MISSING). <prefix>_water.txt.
-#     Underwater lights: the lighting rebuild below.
+#     Underwater lights: the lighting rebuild below. A 3D skybox map with water and no light probe volume gets one around its water
+#     (WATER_SKYBOX_PROBES), so it is lit like the map's own water. <prefix>_skybox_water_probes.txt.
+#     A 3D skybox sea with a hole under the map gets water there (WATER_SKYBOX_FILL). <prefix>_skybox_water_fill.txt.
 #   - lighting (LIGHTING_REBUILD, from rebuild_lighting.py): every light / light probe volume / vis hint is rebuilt from the .vmf with the
 #     real brightness and colour, then light probes, Static -> Stationary lights, vis hints and large-face splitting. Every run by default
 #     (LIGHTING_REBUILD "once" keeps lights you tune in Hammer). <prefix>_lighting.txt.
@@ -148,7 +150,7 @@ from pathlib import Path
 from PIL import Image
 
 # ======================================================================== CONFIG
-VMAP_PATH = r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\content\csgo_addons\hellz\maps"
+VMAP_PATH = r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\content\csgo_addons\addonnamehere\maps"
 EXPORT_DIR = None                      # None -> addon folder = parent of the "maps" folder
 CS2_VERIFY_FOLDER = r"D:\Counter-Strike\Assets\CS2\cs2"
 USE_CS2_VPK = True                     # read the CS2 install's *_dir.vpk indexes directly (always up to date, nothing to extract)
@@ -159,11 +161,19 @@ CS2_EXTRA_VERIFY_FOLDERS = []              # more folders laid out like CS2_VERI
                                        # in addition to the VPK index (and alone if USE_CS2_VPK is False or no VPK is found)
 
 # Source1 roots, searched in this order. Each root holds materials\, models\, sound\ ...
-SOURCE1_ROOT = r"C:\map_sources\maps\mg_hellz_multigame_csgo_beta_d"            # the map's own content
+SOURCE1_ROOT = r"C:\map_sources\maps\mapnamehere_d"            # the map's own content
 SOURCE1_STOCK_ROOTS = [
     rf"D:\Counter-Strike\Assets\Source1\{name}" for name in ("csgo", "css", "hl2", "hl2e2", "custom")
 ]
-SOURCE1_ROOTS = [SOURCE1_ROOT] + SOURCE1_STOCK_ROOTS
+SOURCE1_GAME_ROOTS = SOURCE1_STOCK_ROOTS[:1]   # CS:GO's own content (the first stock root). A file found there is used even when the map brings its own copy under the same path: CS:GO loaded its own file, not the one packed in the map (seen on mg_piratewars: materials/models/props_pipes/pipemetal001a.vtf - the map packs a grey bolted metal, CS:GO drew its own dark brown one). Files CS:GO does not have still come from the map first, then from the other stock roots. [] = the map's copies first, as before
+SOURCE1_ROOTS = SOURCE1_GAME_ROOTS + [SOURCE1_ROOT] + [r for r in SOURCE1_STOCK_ROOTS if r not in SOURCE1_GAME_ROOTS]
+SOURCE1_GAME_ROOT = ""                 # the folder with CS:GO's own files (what its pak01 VPK holds). "" = the first of SOURCE1_STOCK_ROOTS
+GAME_MODEL_WINS = True                 # a model the map packs under the path of one of CS:GO's own models, with other contents, while the materials it names
+                                       # are CS:GO's own (not packed, or packed byte for byte the same): CS:GO's model is imported, not the map's. Seen in game
+                                       # (2026-12-06, ba_jail_ds_dom_v4: its .bsp packs another build of props/cs_assault/streetlight.mdl whose UVs do not fit the
+                                       # streetlight texture - 47% of it on the texture's black - yet in CS:GO the lamp looked right in game, as CS:GO's own model
+                                       # does; imported from the map's folder CS2 showed it wrapped in black). A packed model whose materials differ from CS:GO's
+                                       # too is left as the map has it (model and textures then belong together). <prefix>_game_models.txt
 
 CONVERT_SOUNDSCAPES = True             # env_soundscape(_triggerable) -> CS2's soundevent override (enablesoundevent / soundevent) with a looping event made
                                        # from the map's soundscape script (scripts/soundscapes_*.txt / .vsc in SOURCE1_ROOTS): mg_harero's music
@@ -237,11 +247,27 @@ PHYSBOX_MASS_RENAME = True    # func_physbox / func_physbox_multiplayer are rena
                               # mass. Mass as vbsp computed it: brush volume x Source1 surfaceprop density, or for a hollow surfaceprop (one with a "thickness", e.g. plain "metal" = 0.1 in sheet
                               # metal, glass, tile, plastic) its drawn surface area x thickness x density; capped at 50000 as vbsp did, then x massScale. Rename a physbox to push_<mass>_<name> by hand to override (kept on reruns)
 PHYSBOX_MASS_CLASSES = ("func_physbox", "func_physbox_multiplayer")
-PHYSBOX_MULTIPLAYER_TO_PROP = True   # func_physbox_multiplayer (not in CS2: it does nothing there) -> prop_physics_multiplayer (CS2 has that) with a model made
-                              # from its brushwork: models/<map>/physbox/<hash>.vmdl (render mesh: its drawn faces with their materials and UVs; collision: one
-                              # convex hull per brush, the surfaceprop covering the most drawn area), compiled here. Name, outputs, origin, health, explosion and
-                              # render keys kept; spawnflags mapped to prop_physics ones; csgo_class func_physbox_multiplayer. Its CS:GO mass is still sent as
-                              # SetMass (PHYSBOX_SET_MASS). Identical brushwork shares one model. <prefix>_physbox_props.txt
+PHYSBOX_MULTIPLAYER = True    # func_physbox_multiplayer (not a CS2 class) -> func_physbox with collisionGroup "pushaway" and interactsAs "pushaway". CS:GO's
+                              # was a func_physbox (breakable: health, material, break sound) that put itself in collision group 17, PUSHAWAY, when activated
+                              # (CS:GO server.dll 0x10360ab0); players did not collide with that group (0x102b5703) and pushed such objects away as they
+                              # walked through them. CS2 has that group and layer (vphysics2: "pushaway" names collision group 20 and interaction layer 27),
+                              # its pushaway code picks objects by group 20 (server.dll 0x18098f7a0), and its func_physbox takes both by name from those two
+                              # keys (0x180eab6c7.., applied at 0x180eb6b00): the same two things CS2's own prop_physics_multiplayer sets on itself
+                              # (0x18098b100; seen in game 2026-12-10: players walk through it and push it away). As a func_physbox it keeps what a prop
+                              # cannot have: its health, its break sound by material, CS:GO's sink rate (fluiddragscale, PHYSBOX_BUOYANCY) and mass
+                              # (PHYSBOX_SET_MASS). It is not renamed for push_mass.js (players never pushed it by touch). The old class in csgo_class, and as
+                              # the entity's context PHYSBOX_MULTIPLAYER_CONTEXT (ResponseContext "<it>:1"): a filter_activator_class for
+                              # func_physbox_multiplayer becomes a filter_activator_context for that context (CS2 server.dll 0x180bb93d0: passes an entity
+                              # whose context of that name has a value above 0), so it still tells them from other physboxes (mg_piratewars: only cannon
+                              # balls damage the ships' planks, not the boats). <prefix>_physbox_multiplayer.txt. The two collision keys: not run in CS2
+PHYSBOX_MULTIPLAYER_CONTEXT = "func_physbox_multiplayer"
+GRENADE_CHILDREN_SCRIPT = True # a point_script grenade_children (scripts/grenade_children.js) in maps with grenades (a grenade entity, or a game_player_equip that hands one out). CS:GO removed a grenade's weapon entity once its last grenade was thrown, and whatever a map parented to it with it. CS2 removes a used-up grenade when the player switches to another weapon; with no other weapon (no knife) it stays in his hands, its children stay on him, and the next grenade he picks up cannot be selected until dropped and picked up again (seen in game on mg_piratewars). The script removes a thrown grenade that is used up, still his weapon, and the only thing he holds
+IMPACT_DAMAGE_SCRIPT = True   # a point_script impact_damage (scripts/impact_damage.js) in maps with a func_physbox that has a health. CS:GO hurt a
+                              # breakable physics object by the speed it lost in a collision, whatever it hit; CS2 (server.dll 0x180e621f0) weighs that
+                              # loss with the other object's mass, and a wall, the ground or a parented brush has none: mg_piratewars' cannon balls (health 2)
+                              # never broke on what they hit (in game 2026-12-08). The script sends such a physbox RemoveHealth with CS:GO's damage for the
+                              # speed it lost against something that does not move. It knows them by name: the converter fills the names in with each one's
+                              # physdamagescale. Not seen working in CS2 yet
 PHYSBOX_SET_MASS = True       # CS2 gives a func_physbox its own mass (mg_hellz mg6_balle: 10.6 kg in CS2, 445.4 in CS:GO; tested with physics_debug_entity), so
                               # every physbox is sent SetMass <CS:GO mass> (vbsp's: the collision model's volume x density, see _physbox_mass) whenever it is
                               # created: a logic_auto's OnMapSpawn and OnMultiNewRound for those in the map, and OnEntitySpawned of the point_template /
@@ -295,9 +321,18 @@ GLASS_FLUSH_FIX = True        # glass over opaque faces as CS:GO had it. Valve's
                               # the .vmf itself has level with a pane (it z-fights in CS:GO too) is left as it is. Positions only. Logged in
                               # <prefix>_glass_flush.txt
 ILLUSIONARY_IO_FIX = True     # a .vmf func_illusionary with a name that outputs address (Color, Enable...) or with a parent, dropped by Valve's importer, is rebuilt from the .vmf as a never-solid func_brush with its name, render settings and faces (mg_hellz: mg7_illu). <prefix>_named_illusionary.txt
-SKY_OCCLUDER = True           # every toolsskybox face -> SKY_OCCLUDER_MATERIAL (all maps, every run). It blocks vis as Source1 sky did; plain toolsskybox
-                              # lets vis see through it (the vis compile of mg_hellz got much slower without this). False: sky left as the importer wrote it
-SKY_OCCLUDER_MATERIAL = "materials/tools/toolsskybox_occluder.vmat"
+SKY_MATERIAL = "materials/tools/toolsskybox_occluder.vmat"    # every sky face of a playable map -> this, every run ("" = sky faces left alone).
+                              # The sky occluder (added to CS2 in October 2026: sky_occluder.vfx, mapbuilder.nonsolid + mapbuilder.visblocker) blocks vis
+                              # as Source1 sky did; plain toolsskybox lets vis see through it (the vis compile of mg_hellz got much slower with it).
+                              # Its cost: it is a drawn mesh and shots at it leave bullet marks (mg_piratewars; none with toolsskybox, none in CS:GO).
+                              # "materials/tools/toolsskybox.vmat" = plain sky: no marks, slower vis on big maps.
+                              # NOT materials/tools/skyvisblocker.vmat (2026-12-11b used it for a day): Valve's Source 2 visibility page calls it
+                              # deprecated and shows vis clusters outside the world when it seals a level; the compiler still reads the attribute
+                              # mapbuilder.skyvisblocker and throws the result away (resourcecompiler.dll 0x2549a4).
+                              # A 3D SKYBOX MAP always gets plain toolsskybox: when the main map's cubemaps are baked the 3D skybox is drawn with an
+                              # occluder showing its editor texture, so the skybox room's walls and ceiling hid the sky in every cubemap of the main
+                              # map (mg_piratewars, measured in its compiled env_cubemap_array: lavender 512-unit tiles = the 128 px texture at
+                              # 0.25 x 16, on planes 24000 out and 11104 up). toolsskybox is nodraw: nothing is compiled for it
 SHARED_PARENT_FIX = True      # an entity parented to a name several entities share is pointed at the one CS:GO used (the first in the .vmf), which is renamed <name>__csgo_parent with its outputs copied (mg_divine's sr_props floated ~500 units up). <prefix>_shared_parents.txt
 BRUSH_IO_REVIEW = True        # list every func_brush that outputs Enable / Disable / Toggle / Kill / KillHierarchy / SetParent, with its parent and children, for a check by hand (func_brush is permanent in CS2: killed, it never comes back). <prefix>_brush_io_review.txt
 REFRACT_FACES = "delete"      # faces using a Source1 Refract material (CS2 has no Refract shader): "delete" (only those faces; a mesh / brush entity is removed only when nothing else is left of it) or "nodraw". mg_divine's waterfalls showed or vanished by view angle with the nodraw twin brushes in front. "" = leave them. <prefix>_refract_faces.txt
@@ -322,9 +357,9 @@ ROPE_MATERIALS = True         # each rope's CS:GO RopeMaterial drawn: a copy of 
                               # (the importer's path_particle_cable_static drew every rope as a plain white bar). <prefix>_rope_materials.txt
 ROPE_CLIENTSIDE = True        # path_particle_rope (obsolete in CS2) -> path_particle_rope_clientside (CS2 porting guide 1.3.7). <prefix>_particle_ropes.txt
 EQUIP_SCRIPT = True           # game_player_equip / player_weaponstrip the CS:GO way (server.dll EquipPlayer) by scripts/player_equip.js: named ones become point_scripts of that name (Kill still works), their Use / TriggerFor* / Strip outputs RunScriptInput eq_<N>; no second copy of a gun, "weapon_x N" = N reserve ammo, Strip First / Only Strip Same Weapon Type, item_kevlar / item_assaultsuit as armour; spawn equips run one tick after each spawn with the game_player_equip.sp plugin's strip (point_script player_equip_spawn), a stand-in game_player_equip keeps CS2 from giving the default loadout. The same script puts a map weapon's targetname back when it is picked up (CS2 drops it). <prefix>_equips_script.txt
-EQUIP_SPAWN_KNIFE = True      # EQUIP_SCRIPT: on a map with spawn equips the script clears CS2's default pistol / rifle / grenades (CS:GO gave no default loadout there) but leaves the default knife. CS:GO's own server.dll gave no knife either unless an equip listed one (CCSGameRules::PlayerSpawn, read again 2026-11-28: with a game_player_equip without "Use Only" it never calls GiveDefaultItems), but the servers these maps ran on handed one out (ba_jail_ds_dom: its spawn equip is empty and players had knives). False = no default knife, as stock CS:GO
-EQUIP_PLUGIN_STRIP = False    # EQUIP_SCRIPT: CS:GO itself (CCSGameRules::PlayerSpawn) gave no default loadout, knife included, on a map with a game_player_equip without "Use Only", ran those equips on every spawn, and stripped only for one with "Strip First": without it players kept what they carried into the round. False (default): exactly that, by the map's own flags. True: as on servers running the game_player_equip.sp plugin, where every equip without "Use Only" strips first (at spawn; when fired too, see EQUIP_PLUGIN_STRIP_ON_USE), and without the script such equips get "Strip First" in the map
-EQUIP_PLUGIN_STRIP_ON_USE = True   # EQUIP_PLUGIN_STRIP: the game_player_equip.sp plugin gave equips without "Use Only" "Strip First" for good, so firing one (Use) also stripped. False = its strip only at spawn. mg_hellz: a Use to mg_m4a1 also reaches an empty spawn equip of that name after it, which then strips the guns just given
+EQUIP_SPAWN_KNIFE = True      # EQUIP_SCRIPT: on a map with spawn equips the script clears CS2's default pistol / rifle / grenades (CS:GO gave no default loadout there) but leaves the default knife. CS:GO's own server.dll gave no knife either unless an equip listed one (CCSGameRules::PlayerSpawn, read again 2026-11-28: with a game_player_equip without "Use Only" it never calls GiveDefaultItems), but the servers these maps ran on handed one out (ba_jail_ds_dom: its spawn equip is empty and players had knives). Not on a map that has a "Use Only" equip listing a knife (it hands out its own knives: mg_divine). False = no default knife, as stock CS:GO
+EQUIP_PLUGIN_STRIP = True     # EQUIP_SCRIPT: CS:GO itself (CCSGameRules::PlayerSpawn) gave no default loadout, knife included, on a map with a game_player_equip without "Use Only", ran those equips on every spawn, and stripped only for one with "Strip First": without it players kept what they carried into the round. False: exactly that, by the map's own flags. True (default; the user plays these maps as on such servers and wants last round's weapons gone at spawn): as on servers running the game_player_equip.sp plugin, where every equip without "Use Only" strips first (at spawn; when fired too, see EQUIP_PLUGIN_STRIP_ON_USE), and without the script such equips get "Strip First" in the map
+EQUIP_PLUGIN_STRIP_ON_USE = False  # EQUIP_PLUGIN_STRIP: the game_player_equip.sp plugin gave equips without "Use Only" "Strip First" for good, so firing one (Use) also stripped. False = its strip only at spawn. mg_hellz: a Use to mg_m4a1 also reaches an empty spawn equip of that name after it, which then strips the guns just given
 CSGO_TELEPORTS = True         # trigger_teleport the CS:GO way (server.dll CTriggerTeleport::Touch). With no landmark CS2 turns the toucher to the destination's angles and turns its velocity with them, and with several destinations of one name always takes the same one; CS:GO kept the toucher's own angles (the destination's only with UseLandmarkAngles 1), kept its velocity and cycled through the destinations per trigger -> every trigger_teleport with no landmark becomes a trigger_multiple + teleport_cycle.js. Teleports with a landmark stay (CS2 matches CS:GO there once the key is copied). Also every trigger_teleport: UseLandmarkAngles / CheckDestIfClearForPlayer -> CS2's use_landmark_angles / check_if_dest_clear_for_player (Valve's importer writes 0 there and leaves the map's value under the old name, which CS2 does not read). <prefix>_shared_teleports.txt
 SHARED_NAME_REPORT = True     # list every use of a name several entities share (keyvalues, outputs, AddOutput): <prefix>_shared_names.txt. Changes nothing
 SHARED_NAME_WILDCARD = "color"  # an output aimed at a name several entities share -> target <name>* when that matches only them. "color": only outputs sending Color (the case seen in game: 2 outputs on mg_divine), "props": every output to a name only props share (91), "all": every shared name (132), False: off. (mg_divine's container 'color' outputs reached one prop of 16; <name>* reaches all). <prefix>_shared_targets.txt
@@ -333,7 +368,7 @@ FUNC_BRUSH_REVIEW = True      # list every func_brush sent Enable / Disable / To
 ANIM_ONLY_BY_PROXY = True     # a multi-frame base texture becomes a CS2 animation sheet only when the .vmt plays it by time (AnimatedTexture proxy on $basetexture); otherwise its first frame (comshieldwall: frame picked by player distance in Source1, cycling and going invisible in CS2)
 TEXTURE_SCROLL = True         # Source1 TextureScroll on $basetexturetransform -> csgo_unlitgeneric with a DynamicParams g_vTexCoordOffset that moves with time (rate and angle as in the .vmt). Only the unlit shader scrolled in the CS2 test (mg_divine's waterfall), so such a material is no longer lit by the map (no normal / roughness / detail / self-illum). False = lit and still
 ANIMATED_UNLIT = True         # a lit Source1 material playing its $basetexture frames (AnimatedTexture proxy) -> csgo_unlitgeneric with F_TEXTURE_ANIMATION (sequential). F_FLIPBOOK on csgo_lightmappedgeneric did not play in CS2 (mario_party animated_trim_mario); the unlit animation does (mg_divine mclava). Such a material is no longer lit by the map (no normal / roughness / detail / self-illum). False = lit F_FLIPBOOK (still in game)
-PHYSBOX_EXACT_HULLS = True    # physics hulls kept exactly as CS:GO's brushes: every func_physbox mesh gets Physics Simplification Override with error 0 (Hammer otherwise simplifies an entity mesh's hull, which can grow it), and the hulls of the physbox prop models this script builds faceMergeAngle 0 (an earlier run's model is updated and recompiled) (10 merged nearly coplanar faces and so enlarged rounded shapes). mg_hellz's mg8 balls are exactly as tall as the 128-unit slot they are teleported into: a grown hull jams. <prefix>_physbox_hulls.txt
+PHYSBOX_EXACT_HULLS = True    # physics hulls kept exactly as CS:GO's brushes: every func_physbox mesh gets Physics Simplification Override with error 0 (Hammer otherwise simplifies an entity mesh's hull, which can grow it). mg_hellz's mg8 balls are exactly as tall as the 128-unit slot they are teleported into: a grown hull jams. <prefix>_physbox_hulls.txt
 TRIGGER_EXACT_HULLS = True    # with PHYSBOX_EXACT_HULLS: trigger meshes get Physics Simplification Override with error 0 too, so the compiler builds their hull from the brush's own corners (it otherwise simplifies an entity mesh first, by gameinfo's DefaultHammerMeshSimplification). CS:GO touched with the exact brush. A trigger too thin for its size still gets no hull: see TRIGGER_THIN_SPLIT
 TRIGGER_THIN_SPLIT = True     # CS2's map compiler builds a trigger mesh's hull only when the mesh is thick enough for its size (the test is in _hull_flat_limit, taken from
                               # resourcecompiler.dll and run on test boxes: a 1-unit slab passes up to about 537 units square). Thinner, it first tries the hull 1 unit bigger
@@ -349,8 +384,15 @@ TRIGGER_THIN_SAFETY = 2.0     # the pieces pass the compiler's test this many ti
                               # reproduce: it builds those exactly. Unexplained, hence the margin; raise it if a split trigger is still missing in game
 PHYSBOX_VPHYSICS_SHRINK = 0.5  # vbsp (utils/vbsp/ivp.cpp, VPHYSICS_SHRINK) built every brush entity's physics hull with each side that has a visible face moved 0.5 units in (not on an axis thinner than 1.5), "so these brushes can be constructed touching the world ... without collisions or friction" (vphysics keeps a 0.25 separation): a CS:GO func_physbox collided 1 unit smaller than it is drawn. CS2 collides with the drawn size, so mg_hellz's mg8 balls (128 across) wedged in their 128-unit slot. Each func_physbox / func_physbox_multiplayer mesh gets its hull as a toolsnodraw mesh (named csgo_vphysics_shrink) with its sides moved in as vbsp did; its own meshes still draw, with Physics Type None. Boxes PHYSBOX_SIDE_GAP already gave a collision box are left. 0 = off. <prefix>_physbox_shrink.txt
 CONVEYOR_SCROLL = True        # a func_conveyor face whose Source1 material has a ConveyorScroll proxy (the texture moves with the belt) -> <material>_conveyor_s<speed>.vmat on that entity's faces: csgo_unlitgeneric scrolling as CS:GO's proxy (client CConveyorMaterialProxy): along the texture's U, -speed / 128 texture widths a second, speed = the conveyor's spawn speed (0 -> 100, as CFuncConveyor::Spawn). Unlit, as TEXTURE_SCROLL (lit shaders did not scroll). The same material on world faces is left (CS:GO's proxy moved nothing there). <prefix>_conveyor_scroll.txt
-SKY_CLIP_MATERIAL = "materials/tools/toolsinvisible.vmat"   # SKY_PLAYERCLIP's clip: toolsinvisible stops players, NPCs and physics objects (Source1 sky stopped them all: mg_divine's crates and creeper head rest on sky faces and fell out of the map with toolsplayerclip, which stops players only); not bullets, casts no shadow, does not block vis
+SKY_CLIP_MATERIAL = "materials/tools/toolsblockbullets_cs.vmat"   # the face SKY_PLAYERCLIP lays on every sky face. toolsinvisible (mapbuilder.nodraw, npcclip, passbullets) stops players, NPCs and physics objects (Source1 sky stopped them all: mg_divine's crates and creeper head rest on sky faces and fell out of the map with toolsplayerclip, which stops players only); casts no shadow, does not block vis. BULLETS: CS2's bullet trace (server.dll 0xa71c36, mask 0x1c300b) does hit the pass-bullets layer, so a shot registers an impact on this face and the mark shows on whatever is drawn there (the sky occluder), and the bullet is let through. "materials/tools/toolsblockbullets_cs.vmat" (CS2's own: mapbuilder.nodraw only = the full default collision, surface property blockbullets) is solid to players, physics and bullets as CS:GO's sky was - seen in game on mg_piratewars: no bullet marks on the sky, players and physics still held in the map; toolsinvisible took the marks. Changing this re-materials the sky clip meshes of earlier runs (a mesh all of one clip material whose every face holds a sky face)
 SKY_PLAYERCLIP = True         # CS2's sky does not stop players: every sky face of a playable map's world gets a player clip face on top (a toolsplayerclip copy of the sky faces, a mesh per sky mesh). <prefix>_sky.txt
+SKY_OCCLUDER_IN_CUBEMAPS = False   # "Render to Cubemaps" of every mesh of a playable map that is sky occluder faces only, set every run.
+                              # The occluder is a drawn material (sky_occluder.vfx; plain toolsskybox is nodraw) and the cubemap bake draws
+                              # its tool texture: all ten baked cubemaps of a mg_piratewars build held lavender "OCCLUDE TO SKYBOX" tiles
+                              # where the sky is, and whatever reflects its cubemap (water, weapons, glass) reflected those; the 3D skybox
+                              # map, whose sky faces are nodraw toolsskybox, had the sky in its cubemap. False: the occluder meshes are
+                              # left out of the bake as nodraw sky faces are (in game they still occlude and block vis). A mesh that mixes
+                              # occluder faces with other faces is left alone and logged (<prefix>_sky.txt). Not confirmed in a bake yet
 ORIGIN_DUPLICATE_FIX = True   # delete the copies of brush-entity geometry Valve's importer leaves in the WORLD around the map origin (each brush entity's brushes again, at its own local coordinates). A world mesh is removed only when every vertex lies on the surface of the .vmf's brush entities moved to the origin and it is not world geometry of the .vmf; logged in <prefix>_origin_duplicates.txt, vmap backed up first. Needs the .vmf + numpy
 BROKEN_SCALE_BY_PLANE = True  # a face the face-scale step could not match (left with an absurd scale, e.g. mg_mario_party's mario_brick 0.00069 x 0.00049 on a
                               # 45-degree func_detail wall: the importer's triangle spans two .vmf sides, so it lies in neither) takes the mapping of the .vmf
@@ -385,14 +427,6 @@ ENTITY_PLAYERCLIP_LAYER = True   # a brush entity (not a trigger) whose every fa
                               # parent and user inputs, AddOutput); StartDisabled kept. Not for moving or otherwise used entities (doors, a breakable that
                               # breaks, Toggle): those are listed as LEFT and still block physics objects. Name, parent, outputs kept; the old class in
                               # csgo_classname. Rerun-safe. <prefix>_entity_playerclip.txt
-WATER_BUOYANCY = True         # a trigger_buoyancy (fluid density WATER_BUOYANCY_DENSITY) over each func_water's volume (its depth boxes; parent kept). CS:GO's
-                              # water floated physics objects itself (vphysics fluid controllers on every water brush: mg_mario_party's ragdoll Mario lay
-                              # on the water); CS2's func_water is only a model entity (server.dll: CFuncWater derives from CBaseModelEntity alone) and
-                              # only a trigger_buoyancy (CTriggerBuoyancy, a CBaseTrigger) floats things, so they sank. Rerun-safe (one per func_water,
-                              # found again by csgo_buoyancy_of). <prefix>_water_buoyancy.txt
-WATER_BUOYANCY_DENSITY = 1.0488   # Source's water (surfaceprop "water", 1000 kg/m3) in the unit CS2's buoyancy routine takes: it works with fluid density / 64 kg per
-                              # cubic inch (vphysics2.dll), so 1 is 953.5 kg/m3 and 1000 kg/m3 is 1.0488. (It was 1000: a thousand times water. Things floated with a
-                              # sliver under water and the drag, which grows with the density, held mg_hellz's dinghies to a crawl.) The key is SetFluidDensity
 DEBUG_WATCH_SCRIPT = True     # a point_script debug_watch (scripts/debug_watch.js) in every map: console tools for checking the map in game (sv_cheats 1):
                               # dw_find / dw_watch (place, speed, sudden jumps) / dw_rel (one entity in another's frame) / dw_io (outputs as they fire).
                               # Does nothing until a command is used. False: not added (an earlier run's point_script stays; delete it in Hammer)
@@ -423,7 +457,8 @@ SPOTLIGHT_DLIGHT_FULL_AT = 0.04 # with SPOTLIGHT_DYNAMIC_LIGHT: how far from the
 SPOTLIGHT_DLIGHT_MAX_RANGE = 256.0 # with SPOTLIGHT_DYNAMIC_LIGHT: the furthest the rebuilt light reaches (CS:GO's own radius is up to 552). It casts no shadows, as CS:GO's did not, and at 552 the lights of ba_jail_ds_dom's bar came through the wall into the kitchen behind it (in game 2026-11-29); at SPOTLIGHT_DLIGHT_FULL_AT 0.04 there is next to nothing of it left past 256 anyway
 SPOTLIGHT_BEAM_GAIN = 30.0      # brightness of a rebuilt spotlight beam, times CS:GO's own (colour x 64 / 255). CS:GO drew it brighter than that number: its HDR exposure (ba_jail_ds_dom sets auto exposure 1..2) and bloom multiply an additive beam, CS2's do not, and in game the beams at CS:GO's number were almost invisible. The factor goes into the renderer's overbright, not the colour. 2.0 was still reported dull in game (ba_jail_ds_dom): the beam texture averages 0.18 along its bright centre line and the beam fades to nothing along its length, so 2.0 left about 0.05 of full brightness on average; 12 was 'a lot less dull but still quite dull' next to CS:GO screenshots of the same lamps, hence 30. Raise or lower to taste: it is a plain multiplier, not an engine limit
 LIGHTMAP_RES_VOLUMES = True    # with the vis hints of the lighting step (LIGHTING_VIS): a box of tools/toolslightmapres over every Low / Lower hint box (the playable space the hints were fitted to), so the lightmapper spends its texels where players are and the compile no longer warns "No lightmap resolution volumes set for this geometry". Made anew with the hints on each lighting rebuild; not on a map that has a toolslightmapres mesh of your own. The boxes have no collision and draw nothing
-SPOTLIGHT_TRACE_SCRIPT = True  # a point_spotlight on a moving parent (a lamp on a func_rotating): scripts/spot_trace.js traces its beam every tick while the parent moves and puts the beam's end where it hits, as CS:GO did (point_spotlight.cpp SpotlightUpdate), so the beam grows and shrinks as it sweeps the room. Without it the beam keeps the one length the converter gives it. False = no script
+SPOTLIGHT_BEAM_TRACE = True    # a point_spotlight on a moving parent (a lamp on a func_rotating): CS:GO traced it every tick and ended its beam at whatever it pointed at (point_spotlight.cpp SpotlightUpdate), so the beam grew and shrank as it swept the room. Its particle does the same in the player's own game, every frame: it traces from the lamp along the beam (C_OP_SetControlPointToImpactPoint, world geometry only: brush entities, props and players do not end it) and draws the beam to where that stops, SpotlightLength at most. False = the beam is drawn rigid at the one length it has where the map placed it (a lamp that rests pointing at a ceiling 30 units away then keeps a 30 unit beam as it turns: ba_jail_ds_dom's red lamps)
+SPOTLIGHT_TRACE_SCRIPT = True  # a point_spotlight on a moving parent that has a dynamic light (SPOTLIGHT_DYNAMIC_LIGHT): scripts/spot_trace.js watches the lamp, and once it has moved the beam's end from where it rested, the light is put away for the rest of the round (the beam's end entity, which carries it, goes far under the map). CS:GO loses that light the same way once the spotlight's end has moved (read in its server and client binaries; ba_jail_ds_dom's disco lamps, where the lit patches go out when the lamps start turning). The beam itself is traced by its own particle (SPOTLIGHT_BEAM_TRACE), not by the script. False = no script: the light stays where the beam rested
 SPOTLIGHT_DYNAMIC_LIGHT = True # the dynamic light CS:GO put at the end of a point_spotlight's beam (spawnflag 2 'No Dynamic Light' off, and the spotlight named or parented): a light_omni2
                               # <name>__dlight (Dynamic, no shadows) 5 units above the beam's end marker, parented to it, the spotlight's colour, radius 3 x 1.8 x the beam's width there
                               # (capped at 102.3) as CS:GO's spotlight_end light (Source SDK 2013 point_spotlight.cpp / c_spotlight_end.cpp; not re-read in CS:GO's binary). CS:GO's dlight
@@ -470,7 +505,9 @@ SOFT_BARRIERS = True          # trigger_softbarrier (gone in CS2) -> a trigger_m
 PROBE_DETAIL_ENTITIES = True  # (in game 2026-11-30, ba_jail_ds_dom: a vent that never matched its wall now blends into it.) CS2 lights a brush entity (func_breakable, doors, buttons ...) from the light probe volume it is in, never from the lightmap ("Lightmap Static" was tried: a func_breakable still did not match its wall, doors went black), and the room volumes the lighting step makes hold one sample every 48 units, so a vent in a wall gets one flat tone where the wall around it has the lightmap's shading. Each drawn brush entity (over the whole way it moves) gets a small env_light_probe_volume of its own, bounds + PROBE_DETAIL_MARGIN, with a sample every PROBE_DETAIL_VOXEL units (Hammer's "Very High Resolution") and a priority above the room's, so its lighting follows the wall it sits in far more closely. Touching ones share a volume; one that would need more than 64 samples a side uses 24 units, and past that is left to the room's volume. It cannot be exact: a probe is a sample of the light in the air next to the wall, not the wall's lightmap. More volumes = a longer light bake. <prefix>_probe_detail.txt
 PROBE_DETAIL_VOXEL = 12.0     # units between samples in those volumes (12 very high, 24 high; the room volumes use 48)
 PROBE_DETAIL_VOXEL_MIN = 4.0  # ... and for an entity thinner than two of those samples: half its thickness, down to this (in game on 12, ba_jail_ds_dom: one vent matched its wall and another, in a wall between two differently lit rooms, did not)
-PROBE_DETAIL_MARGIN = 24.0    # units added around the entity on every side
+PROBE_DETAIL_MARGIN = 24.0    # units added around the entity on every side (less on a side where something else lit from probes stands closer)
+PROBE_DETAIL_MAX_SAMPLES = 131072   # a volume holding a BRUSH_RENDER_CLASSES entity (func_breakable) may be longer than 64 samples a side to keep the sample size its thickness asks for (a breakable floor 600 units long and 10 thick), up to this many samples in all
+PROBE_DETAIL_SHADOWS = True   # an entity that BRUSH_DISABLE_RECEIVING_SHADOWS stopped receiving shadows receives them again once it is inside one of these fine volumes with a sample size its thickness asks for. Not receiving them, it is lit by every light in range, the ones behind walls too: worked out from the .vmf's lights and brushes for ba_jail_ds_dom, the two faces of the hidden wall panel at 2103 1082 60 get 1.27x and 1.34x the direct light of the wall they sit in (in game: that panel never matched), the room side of the one at 1185 959 54 gets 1.05x (in game: blends perfectly), and 89 of the 150 drawn func_breakable faces of the map get over 1.25x. What made shadows on a breakable look wrong before (see BRUSH_DISABLE_RECEIVING_SHADOWS) was the room volume's one sample every 48 units; the fine volume has samples on each side of the panel. Not seen in game yet
 PROBE_COVER_ENTITIES = True   # after the lighting rebuild: a drawn brush entity (func_brush, func_door ...) or prop that no env_combined_light_probe_volume covers
                               # gets one around it (its bounds + 96 units; touching ones merged), copied from the map's own volumes. CS2 lights entities only
                               # from light probes, so one outside every volume (the probe pass fills sealed compartments; a floor that is itself an entity,
@@ -571,14 +608,14 @@ GAME_UI_MODE = "script"       # game_ui (gone in CS2; it gave a player's keys to
                               # its outputs renamed to OnCaseNN. "script": scripts/game_ui.js reads the keys (cs_script WasInputJustPressed / Released) and Activate / Deactivate aimed at it become
                               # RunScriptInput gui_on_<name> / gui_off_<name> on a point_script game_ui; works on any server. "cs2fixes": the logic_case gets vscripts game_ui and the plugin's flags
                               # (32 freeze, 256 jump deactivates), Activate / Deactivate stay: needs a server running CS2Fixes (which calls its own game_ui deprecated). "": left alone and logged.
-                              # Not copied in either mode: Hide Weapon (64), FieldOfView, the XAxis / YAxis / AttackAxis / Attack2Axis outputs; "+use deactivates" (128) only in "script" mode.
+                              # Not copied in either mode: Hide Weapon (64), FieldOfView; "+use deactivates" (128) only in "script" mode. The XAxis / YAxis / AttackAxis / Attack2Axis outputs: "script" mode only (see _GAMEUI_AXES).
                               # Freeze Player in "script" mode zeroes the player's ground speed each tick (no script can set CS:GO's FL_ATCONTROLS). Not run in CS2 yet.
 PHYSBOX_BUOYANCY = True       # func_physbox in water, from the two physics DLLs. Lift: CS:GO = water density x submerged volume x the object's buoyancy ratio (its density /
                               # its surfaceprop's density), so it floats by its surfaceprop alone (wood 700: 70% under) whatever massScale made it weigh. CS2 (vphysics2.dll's
                               # body buoyancy routine) = mass x g x buoyancy scale x fluid density x submerged volume / (64 x the mass its shapes' own densities give, kg/in3):
-                              # the same ratio is built in, and fluid density 1 is water (see WATER_BUOYANCY_DENSITY). An object then floats by the density CS2 gives its surfaceprop, and CS2's
+                              # the same ratio is built in; the fluid is func_water's own, density 1 = 953.5 kg/m^3 (see CS2_WATER_DENSITY). An object then floats by the density CS2 gives its surfaceprop, and CS2's
                               # surfaceproperties.vsurf_c differs from CS:GO's table where CS:GO took a density from the "base" (wood_crate 700 from wood, metal 2700 from
-                              # solidmetal: both 2000 in CS2). buoyancyscale = CS2's density / CS:GO's puts it at CS:GO's depth. CS2's density is that of the
+                              # solidmetal: both 2000 in CS2). buoyancyscale = CS2's density / CS:GO's x 1.0488 (CS:GO's water / CS2's) puts it at CS:GO's depth. CS2's density is that of the
                               # meshes that collide: where the shrink / side-gap steps made tool-textured collision copies it is "default" (2000) whatever the
                               # brush is made of (mg_hellz's wooden dinghies sank with the scale worked out from wood); otherwise the brush's surfaceprop,
                               # which the CS2 material must carry. <prefix>_physbox_buoyancy.txt. Drag: CS:GO's buoyancy solver (vphysics.dll) pushes back with 0.5 x water density x speed^2 x
@@ -612,19 +649,75 @@ PHYSBOX_OVERLAP_NOCOLLIDE = True  # func_physboxes that stand inside one another
                               # <a>__nocollide__<b> (collisions off). Difference: the pair never collides again, where CS:GO's did once apart.
                               # Only pairs whose boxes overlap by more than PHYSBOX_OVERLAP_MIN units on every axis and by half the smaller box's volume. <prefix>_physbox_overlap.txt. Not run in CS2
 PHYSBOX_OVERLAP_MIN = 2.0
+EMBEDDED_DEST_SOLID = True    # A teleport destination or spawn point that lies inside a solid world / func_detail brush: CS:GO put the player inside the
+                              # brush, where he was stuck and stayed (mg_divine's ball battle: the player who controls a ball is teleported into the
+                              # middle of the central pillar, out of the game's way). In CS2 world geometry collides as a polygon soup with nothing
+                              # inside it (Hammer's mesh Physics Type "default": "single convex if part of an entity, mesh if world geometry"), so he
+                              # fell down the inside of the pillar and died at the bottom. Each such brush gets one player clip mesh of its own shape
+                              # (EMBEDDED_DEST_INSET units smaller, so nothing outside it changes) with Physics Type "convex_single": solid all
+                              # the way through, to players only. A place counts when the middle of a standing player there is more than
+                              # EMBEDDED_DEST_DEPTH units inside the brush. <prefix>_embedded_destinations.txt
+EMBEDDED_DEST_DEPTH = 8.0
+EMBEDDED_DEST_INSET = 1.0
+ENTITY_MIXED_COLLISION = True  # a brush entity that has clip meshes (every face a tool material other than toolsnodraw: player clip, invisible ...) AND
+                              # plain colliding meshes (drawn faces / toolsnodraw: a func_physbox's csgo_vphysics_shrink hulls) gets Hammer's Collision
+                              # Property Override "default" on the plain ones (its entry in scripts/collision_properties.txt: collision group default,
+                              # no layers; Hammer: "the collision group and interaction layers to use, rather than those specified in the material").
+                              # CS2's map compiler gave such meshes the collision attributes of the entity's clip meshes: mg_piratewars' boats (30 hull
+                              # meshes beside 5 player clip brushes and 1 invisible brush) compiled as 35 player-clip hulls + 1 invisible (read from the
+                              # compiled map; a func_physbox of hull meshes only compiles as default), so a knife went through the boat where CS:GO's
+                              # brushes were solid, and only hurt it on the invisible brush (seen in game). A mesh that already has an override keeps
+                              # it. <prefix>_mixed_collision.txt. Not confirmed in a compile yet
 PHYSBOX_RIDER_DECK = True     # A TEST (second form). A func_physbox a phys_thruster drives (a boat) with players on it: to CS2's physics a player cannot
                               # be moved, so the boat was held where he stood and pressed down (mg_hellz). The physbox no longer collides with players
                               # (interactsExclude player) and a func_clip_interaction_layer <name>__deck (player clip, a copy of its colliding meshes,
                               # parented to it) carries them. Tried alone the deck carried riders sideways but did not lift them: they sank into it
                               # whenever the boat rose; in game (2026-11-28) it did not carry them sideways either. game_ui.js now moves everyone standing on a __deck by as much as it moved and turned each tick (when the engine has not), and raises them when it rises. Only on
                               # maps that have the game_ui script. <prefix>_rider_decks.txt. Not run in CS2
+RIDER_DECK_WALLS = True       # the pieces of each such deck are written into game_ui.js (its DECKS table), and the script holds riders by them itself.
+                              # CS2 makes a solid that is parented to a moving physics object a moving body of its own, held to its parent's by a weld
+                              # joint (server.dll: CModelState motion type 0x180c9a9e0, "hierarchy constraint" 0x18057ba40), and a player pushes
+                              # that body aside: in game (gui_log 3, 2026-12-13, mg_piratewars) a rider pressing on the deck's wall moved the wall 19
+                              # units out of its place within two seconds and walked out of the boat, while the deck entity stayed with its boat.
+                              # (Hung from a point entity the deck is a body nothing pushes, but in game, 2026-12-19, riders fared worse on it; a
+                              # solid copy parented to a mover also failed for cs2mapping's moving walls, docs/porting/scripted-movers.md.) So the
+                              # script works the walls out from the pieces, on the deck entity's own axes, the way cs2mapping's scripted movers
+                              # collide theirs. Checked against the 2026-12-13 logs: the script stops a rider where the game's own collision
+                              # first did (25.92 / -25.02 across the deck with the boat frozen, the game's own figures; -18.39 against the game's
+                              # -18.41 on the boat turned 45.8 degrees), and put through it the rider's logged moves end at the wall instead of
+                              # 32 and 40 units past it. A mesh that is not convex is left out (logged). False: no table, the script leaves the
+                              # walls to the game. <prefix>_rider_decks.txt. Not run in CS2
 ROUND_SOUND_STOP_AT_ROUND_END = True   # (on since 2026-11-28: with mp_round_restart_delay 0 mg_mario_party's music still played into the next round on a natural restart. On a server with a longer delay the music now stops when the round ends, a few seconds before CS:GO's did; False = only at the restart.) With ROUND_SOUND_STOP: a second listener on round_end. For a server with mp_round_restart_delay under about 0.5:
                               # there cs_pre_restart and the restart fall in the same server frame, outputs are queued for the next (server.dll: an output always
                               # goes through the event queue), and by then the StopSound reaches the respawned entities. round_end comes at least a frame before
                               # the restart. With a normal delay it would also cut music the map starts as the round ends, so it is off
 EXPLODE_MAGNITUDE = True      # CS:GO's func_breakable / func_physbox with explodemagnitude above 0 exploded when broken (ExplosionCreate at its centre with that
                               # magnitude, from the Source SDK). CS2's have no such key: each gets an env_explosion explode__<name> with iMagnitude at its centre
-                              # (parented to a named one), set off by its OnBreak. <prefix>_explode_magnitude.txt. None of the test maps has one: not run in CS2
+                              # (parented to a named one), set off by its OnBreak, with the spawnflags CS:GO gave that explosion (1064: no sparks, no dynamic
+                              # light, no smoke; server.dll CBreakable::Die -> ExplosionCreate). <prefix>_explode_magnitude.txt
+ENV_EXPLOSION_PARTICLE = True # CS:GO's env_explosion effect as generated particles. CS:GO drew no sprite (fireballsprite is sent but never drawn: client.dll
+                              # C_TEExplosion::PostDataUpdate -> C_BaseExplosionEffect::Create) but particles of its own: smoke (4 + 8 + 32 puffs of
+                              # particle/particle_noisesphere, coloured by the light 32 units along the explosion's direction), 16 embers
+                              # (effects/fire_embers1 / 2), 32 fireballs (effects/fire_cloud2), 8-16 spark streaks and 16-32 cement chips
+                              # (effects/fleck_cement1 / 2), and the sound BaseExplosionEffect.Sound. The direction: away from what is near, from 6
+                              # traces of iMagnitude units along +-x, +-y, +-z (straight up in the open). The smoke, embers and fireballs faded out
+                              # from 128 to 64 units in front of the camera; a chip stopped spinning once it came to rest. And a glare over the view
+                              # for 0.1 s (sun/overlay, CExplosionOverlay) when the explosion was within 40 degrees of the view's middle and not hidden
+                              # from it, larger and fainter off the middle (see _explosion_glare_body).
+                              # Spawnflags (server.dll CEnvExplosion::InputExplode): 4 no smoke, embers, fireballs or glare, 256 no smoke, 512 no
+                              # sparks or chips, 64 no sound, 1024 no dynamic light, 32768 an ice explosion (the sound explode_3 and the glare only).
+                              # CS2 plays the particle of
+                              # the explosion's type (scripts/explosion_types.vdata; "default" when none) and plays explosion_custom_effect only for the
+                              # type "custom" (server.dll 0xd8c5c0), at the point CS:GO used (8 above the origin traced 40 down, 24 off a surface it
+                              # hits); "custom" keeps the type's default decal (Scorch) and the damage. Each env_explosion gets explosion_type custom,
+                              # the particles for its flags and magnitude (particles/explosion/csgo_explosion*_m<magnitude>.vpcf, a child per part,
+                              # numbers from CS:GO's code: see _explosion_part_body; every part makes the 6 traces itself when it starts: _x_dir_pre)
+                              # and explosion_custom_sound. CS2's client makes the rest itself for every env_explosion whatever its type, with CS:GO's
+                              # numbers (client.dll): the 0.1 s light (255 220 128, radius 255, C_BaseExplosionEffect::CreateDynamicLight) unless
+                              # spawnflag 128, and the push on ragdolls within the radius (affect_ragdolls, always sent by the server). CS:GO's own
+                              # no-light flag was 1024, and its 128 ("random orientation") did nothing in its client: 128 is set from 1024. Not
+                              # reproduced: the water version CS:GO drew instead of all this (glare included) for an origin under water (none of the
+                              # test maps has one), a chip's spin turning round and slowing at each bounce. <prefix>_explosions.txt
 TEAM_INTRO_OFF = True         # CS2's client stops every sound that is not in the music mix group when the team intro of a match's first round ends (client.dll plays
                               # StopSoundEvents.StopAllExceptMusic from its team intro HUD code; seen in game: mg_mario_party's lobby music cut out about 5 s into the first round after a
                               # load or mp_restartgame, later rounds fine). A map with a sound playing from map spawn gets a logic_auto that runs "mp_team_intro_time 0" (a workshop
@@ -649,14 +742,18 @@ DROPPED_BRUSH_CLASSES = ("func_brush", "func_wall", "func_wall_toggle", "func_bu
 RENDER_FROM_VMF = True        # RENDERMODE_CS2: with the .vmf, an entity CS2 would hide (kRenderNone) though Source1 drew it gets kRenderTransAlpha, and renderamt below 255 on a Normal-mode entity (Source1 ignores it; CS2 draws it see-through) becomes 255. FIXED / CHECK rows in <prefix>_cs2_keyvalues.txt
 RENDERMODE_CS2 = True         # every rendermode written as CS2's RenderMode_t (0 normal, 1 translucent, 2 none); Source1's other values are bad enums in CS2
 BRUSH_RENDER_MODE = "texture"          # Render Mode: "normal", "texture" (or a raw kRender... value); None = leave
-BRUSH_DISABLE_RECEIVING_SHADOWS = True # Disable Receiving Shadows (otherwise a shadow over part of the entity darkens all of it); None = leave
+BRUSH_DISABLE_RECEIVING_SHADOWS = True # Disable Receiving Shadows (otherwise a shadow over part of the entity darkens all of it); None = leave. With PROBE_DETAIL_SHADOWS an entity inside a fine probe volume receives them again
 BRUSH_DISABLE_MESH_MERGING = True      # Disable Mesh Merging on the entity's meshes; None = leave
 BRUSH_SYNC_MESH_SHADOWS = True         # every brush entity (any class): its meshes get the entity's Cast Shadows value. Hammer writes both when you edit it; the importer left the meshes at 0 (Enabled) on entities set to No Shadows
 WATER_VOLUMES = True          # Source1 water -> CS2: world geometry with a Source1 "Water" material is moved into a func_water (swimmable), func_water_analog -> func_water, flat water gets its depth back from the .vmf, and the Source1 water materials are converted (WATER_CONVERT). Patched in place (Hammer must be closed); <prefix>_water.txt. Reruns never touch water already in a func_water. Underwater lights come from the lighting rebuild (LIGHTING_UNDERWATER)
 WATER_CONVERT = True          # Source1 water materials (shader Water) become CS2 water materials of their own at the same path (csgo_water_fancy, fog colour and murkiness from the .vmt and its $bottommaterial) instead of being swapped for a stock CS2 water. WATER_MATERIAL is then only the fallback when the .vmt is not found
 WATER_CONVERT_OVERWRITE = True   # rewrite the generated water vmats every run. Set False once you tune one in the Material Editor
-WATER_RENDER_BACKFACES = True # draw the water surface from below too (the Material Editor's 2-Sided Rendering > Render Backfaces). Off, the surface is invisible from under the water and everything above it stays sharp at any distance; CS:GO showed the underside of the surface, and things above it faded out
-WATER_SKYBOX_FADE = 0.1       # with a 3D skybox map (Map Type "3D Skybox", referenced by a skybox_reference): the main map's water fades out over this fraction of its extent at each edge so the skybox water shows behind it (csgo_water_fancy's Map Settings; cs2kz "Infinite water"), and the skybox map's water gets <name>_skybox.vmat, the same water without the fade
+WATER_MAX_DEPTH = 1.0         # Water Max Depth of the generated water materials (the map's and the 3D skybox copy). csgo_water_fancy measures the water in front of what lies behind it in hundreds of units, capped at this, and from that depth takes how far the fog has closed (1 - exp(-Water Fog Strength x depth)) and how far the decay colour (the Source1 $refracttint) has tinted the fog colour and what is seen through the water (exp((tint - 1) x Decay Strength x depth)). In the 3D skybox view it takes the depth as 1.0 whatever the water is (its pixel shader), so 1 is the one cap at which deep water in the map and the same water in the 3D skybox come out the same colour: at 100, mg_piratewars' 808-unit-deep sea (tint 0.9) was 0.62 x its fog colour against the skybox sea's 0.94 (seen in game: darker and more saturated; at 1 the two line up). It is also where the tint is closest to CS:GO's, one flat multiplier at any depth (here exp(tint - 1) from 100 units of water on). What it costs: water with a $fogend above about 800 never fogs over completely (1 - exp(-2400 / $fogend) at most: 70% for 2000), where CS:GO's was solid from $fogend units on
+WATER_EDGE_HARDNESS = 300.0   # Edge Hardness (Material Editor: Waves) of the generated water materials: a hard water line, as CS:GO's water had. csgo_water_fancy (its refraction variants, decompiled from csgo_water_fancy_vulkan_50_ps.vcs) draws each water pixel as mix(what lies behind the water, darkened by up to 40%, the water's own shading, t) with t = saturate(Edge Hardness x depth + foam + 2 x a - 1.5): depth as for Water Max Depth (so at most that), a = the alpha of the debris texture (0.5 in these materials, which set none: read from a compiled one). The water is not drawn at all where Edge Hardness x depth is under 0.5 and fully drawn from 1.5 on: at 300 from half a unit of water on. One value for every water: the setting is the material's, so every water of that material has it. (A soft edge, 2 on mg_piratewars' sea, takes away the dark half-unit line where the map's water meets the sky wall with the skybox sea behind it - seen in game - but leaves water under 25 units undrawn and anything under 75 see-through: set in the Material Editor on a map that wants it, with WATER_CONVERT_OVERWRITE off)
+WATER_ROUGHNESS = 1.0         # Water Roughness Min and Max (Material Editor: Vertex Paint Values) of the generated water materials, both set to this. csgo_water_fancy multiplies its waves (normal strength, high-frequency weight, wave height) by a roughness that is mix(Min, Max, the mesh's vertex paint) in the map and always Max in the 3D skybox view (the shader's source, csgo_water_fancy.slang in SteamDatabase/GameTracking-CS2). Converted water has no vertex paint, so the map's water takes Min and a 3D skybox sea takes Max: with Min 0.1 and Max 1 the map's water was a flat mirror beside a rippled skybox sea (mg_piratewars). Lower = calmer water, in the map and the skybox alike
+WATER_RENDER_BACKFACES = True # the Material Editor's 2-Sided Rendering > Render Backfaces on the generated water materials. Seen in game (mg_piratewars): a 3D skybox sea shows its underside from below, the map's own water does not, on or off. csgo_water_fancy's map view takes the square root of the height of the camera's direction above the surface (csgo_water_fancy.slang), which has no value from below; its 3D skybox view leaves that term out. CS:GO showed the underside of the surface ($bottommaterial): not rebuilt
+WATER_SKYBOX_FILL = True      # a 3D skybox sea that leaves a hole where the map is (CS:GO skybox seas are rings around the map) gets water in the hole, where the map itself has water at that level (<prefix>_skybox_water_fill.txt). CS2 shows the 3D skybox through the sky walls below the water line too: the hole was a strip of plain sky colour along the map's edge, between the map's water and the skybox sea
+WATER_SKYBOX_PROBES = True    # a 3D skybox map that has water and no light probe volume gets one env_combined_light_probe_volume around its water (<prefix>_skybox_water_probes.txt). A 3D skybox map is lit on its own: the main map's water takes its reflection and fog lighting from the probe volume it lies in, and the skybox water, in none, came out darker than the same water in the map (mg_piratewars). Made once: a skybox map that already has a probe volume is left alone. Needs a bake to show
 WATER_FOG_STRENGTH_AT_300 = 8.0   # CS2 g_flWaterFogStrength for a Source1 $fogend of 300 units (scaled by 300 / $fogend): how fast the water turns its fog colour. 8.0 (variant B) aims at CS:GO's solid teal sea; 1.0 left piratewars a grey mirror. Tune in the Material Editor (Water Fog Strength) and put the value here
 SELFILLUM_MASKS = True        # a $selfillum material gets CS2's self-illumination in full: F_SELF_ILLUM with a TextureSelfIllumMask (the .vmt's $selfillummask, else the base texture's alpha, as Source1 reads it; all of it for a texture with no alpha), brightness SELFILLUM_BRIGHTNESS; a LightmappedGeneric one goes on csgo_complex. F_SELF_ILLUM alone on csgo_lightmappedgeneric drew mg_divine's lava red and see-through. False: just F_SELF_ILLUM, as before
 SELFILLUM_BRIGHTNESS = 4.0    # SELFILLUM_MASKS: g_flSelfIllumBrightness (the value the cs2mapping model converter create/mdl2cs2.py gives CS:GO $selfillum)
@@ -702,6 +799,7 @@ REPORT_NEVER_ENABLED = True   # list the .vmf entities that start off / disabled
 REPORT_DROPPED_IO = True      # list the entity outputs (IO) that are in the .vmf but not in the .vmap -> <prefix>_dropped_io.txt. Only outputs to !self / !activator / !caller are put back (RESTORE_SELF_IO); the rest are listed. Needs the .vmf
 RESTORE_SELF_IO = True                 # outputs the Hammer importer dropped whose target is !self / !activator / !caller (a button's OnPressed !self Lock) are put back from the .vmf (needs REPORT_DROPPED_IO). vmap backed up first
 SOUND_RANGE_MIN = 0.0                  # floor for the curve end distance after scaling (0 = none)
+SOUND_DRY_MUSIC_NO_CULL = True         # an ambient_generic sound with the '#' prefix (dry mix: music) that does not loop and has a range gets voice_culling_threshold = 0 on its event: it keeps running, unheard, for a player out of range and is there when he walks into range, as in CS:GO, where the mixer kept a zero-volume sound only if it looped, was speech or had the '#'. CS2 ends any other sound that does not loop once it is out of range, as CS:GO did. <prefix>_sound_dry_music.txt
 SOUND_SOURCE1_FALLOFF = True           # True: the volume curve follows Source1's own distance model for ambient_generic (sound level from the radius, then gain = 1/(distance x dist_mult), see _source1_gain). False: the old straight line to silence at the radius
 SOUND_SOURCE1_GAIN_MIN = 0.01          # snd_gain_min: below this gain Source1 fades the sound to 0 over the same distance again (default 0.01 in the Source engine code)
 SOUND_ENTITY_VOLUME = True             # multiply each ambient_generic's Volume keyvalue (stored as health, 0-10, default 10) into its event volume. Several entities on one event: the loudest wins
@@ -744,7 +842,9 @@ FIRE_POINT_HURT_DAMAGE = 1.0           # point_hurt damage per hit (CS:GO fire: 
 FIRE_POINT_HURT_DELAY = 1.0            # seconds between hits (CS:GO: fire_dmginterval 1.0)
 FIRE_SIZE_STEP = 36.0                  # CS:GO picked the fire particle by floor(firesize / 36): 0 tiny, 1 small, 2 medium, 3+ large (Source SDK c_fire_smoke.cpp: the client scale is the firesize)
 CONVERT_STEAM_TRAILS = True            # env_smokestack -> info_particle_system with a generated particles/smokestack particle (its keyvalues, Source SDK C_SmokeStack; start_active from InitialState; TurnOn/TurnOff -> Start/Stop). env_steam -> info_particle_system with its generated particles/steam particle (start_active from InitialState; TurnOn/TurnOff inputs -> Start/Stop), and env_spritetrail -> info_particle_system with a generated trail particle (particles/spritetrail/: a ribbon behind the parent, Source1 sprite texture, width, lifetime, colour). In the vmap, backed up first; <prefix>_steam_trails.txt
+ENV_SPRITE_PARENTED_GLOWS = True       # ENV_SPRITE_PARTICLES also takes the generic glows (sprites/glow, sprites/glow01) that have a parent. Left as the importer's env_particle_glow (particles/environment/glow01.vpcf) they did not follow their parent: switched on, the glow stayed where the parent was at that moment (mg_piratewars: the lights on the boats). The converter's own sprite particle locks its sprite to the entity (C_OP_PositionLock) and follows it
 ENV_SPRITE_PARTICLES = True            # env_sprite / env_sprite_oriented / env_glow with its own sprite (the importer makes every one an env_particle_glow drawing CS2's generic glow01, keeping the sprite only as "s1 env_sprite material") -> info_particle_system with particles/sprite/<from its keyvalues>.vpcf drawing that sprite as CS:GO did: texture width x scale across (the scale as networked: steps of 0.25, at least 0.25, so 0 / absent = 0.25), rendercolor, renderamt, additive for Glow / Additive / World Space Glow render modes (and a $additive material in Normal), else blended by the texture's alpha; HDRColorScale; follows its parent. Sprites drawn with sprites/glow (what glow01 stands for) are left as the importer made them. ShowSprite / HideSprite -> Start / Stop (as for the glows). <prefix>_env_sprites.txt
+PARTICLE_ENDCAP_DECAY = True           # a generated particle whose particles never die on their own (a sprite, a halo, a laser / beam: no C_OP_Decay) also gets C_OP_EndCapTimedDecay (decay time 0), which kills them when the effect plays its end cap. CS2's client does not clear an entity's particles when the entity is removed: it stops their emitting and plays the end cap (client.dll, C_BaseEntity's destructor -> CParticleProperty: StopEmission with bRemoveAllParticles false, bPlayEndCap true for an effect that is awake), so a never-dying sprite stayed in the air where its entity was when that was killed, or removed with its parent (in game 2026-12-12, mg_piratewars: the lights of a boat stayed after the boat was killed; CS:GO removed an env_sprite with its parent, and CS2's server still deletes the children: "Deleting orphaned children"). Stop and DestroyImmediately are as before (neither plays the end cap). False = no such operator
 ENV_SPRITE_ANIMATE = True      # with ENV_SPRITE_PARTICLES: a sprite whose texture has 3+ frames and a framerate plays them as CS:GO did (client.dll C_Sprite: max frame = count - 1, the frame advances framerate x time and wraps at the max frame, so frames 0 .. count-2 cycle and the last is never shown; 2-frame sprites stay still): the frames are exported as .tga, named in an .mks sheet and drawn by the particle at framerate frames a second. False = frame 0 only
 GENERATE_STEAM_PARTICLES = True        # write a particle for each STEAM_EFFECTS entry (env_steam replacement)
 STEAM_FROM_VMAP = True                 # read env_steam entities from the (text) .vmap files and build a particle for each distinct set of keyvalues
@@ -1065,10 +1165,68 @@ def find_ci(root: Path, rel: str):
         cur = cur / match
     return cur
 
+_MODEL_FILE_ENDS = (".dx90.vtx", ".dx80.vtx", ".sw.vtx", ".vtx", ".mdl", ".vvd", ".phy", ".ani")
+_GAME_MODEL_ROWS = {}
+
+def _same_bytes(a, b):
+    try:
+        return os.path.getsize(a) == os.path.getsize(b) and Path(a).read_bytes() == Path(b).read_bytes()
+    except OSError:
+        return False
+
+def _source1_game_root():
+    return SOURCE1_GAME_ROOT or (SOURCE1_STOCK_ROOTS[0] if SOURCE1_STOCK_ROOTS else "")
+
+@lru_cache(maxsize=100_000)
+def _game_model_wins(base: str) -> bool:
+    """GAME_MODEL_WINS: see the setting. base = 'models/x/y' (lower case)."""
+    groot = _source1_game_root()
+    if not (GAME_MODEL_WINS and groot and SOURCE1_ROOT) or os.path.normcase(os.path.abspath(groot)) == os.path.normcase(os.path.abspath(SOURCE1_ROOT)):
+        return False
+    own, game = find_ci(Path(SOURCE1_ROOT), base + ".mdl"), find_ci(Path(groot), base + ".mdl")
+    if not (own is not None and game is not None and own.is_file() and game.is_file()) or _same_bytes(own, game):
+        return False
+    other = []                                   # materials / textures of the map's copy that are not CS:GO's
+    for vmat in parse_mdl_materials(str(own)):
+        vmt = os.path.splitext(vmat)[0] + ".vmt"
+        o = find_ci(Path(SOURCE1_ROOT), vmt)
+        if o is None or not o.is_file():
+            continue                             # (not packed: CS:GO's own, or nobody's)
+        g = find_ci(Path(groot), vmt)
+        if g is None or not g.is_file() or not _same_bytes(o, g):
+            other.append(vmt)
+            continue
+        for a, b in re.findall(r'"([^"\n]*)"|([^\s{}"]+)', read_text_safe(str(o))):
+            t = rel_norm(a or b).lower()
+            t = t[:-4] if t.endswith(".vtf") else t
+            if not t or len(t) > 200 or t.startswith("$") or t.startswith("%"):
+                continue
+            vtf = ("" if t.startswith("materials/") else "materials/") + t + ".vtf"
+            ot = find_ci(Path(SOURCE1_ROOT), vtf)
+            if ot is None or not ot.is_file():
+                continue
+            gt = find_ci(Path(groot), vtf)
+            if gt is None or not gt.is_file() or not _same_bytes(ot, gt):
+                other.append(vtf)
+    if other:
+        _GAME_MODEL_ROWS[base] = (f"KEPT\t{base}.mdl\tthe map's own copy differs from CS:GO's, and so do its materials ({', '.join(sorted(set(other))[:4])}"
+                                  f"{' ...' if len(set(other)) > 4 else ''}): the map's model and materials are used together")
+        return False
+    _GAME_MODEL_ROWS[base] = (f"GAME\t{base}.mdl\tthe map's own copy differs from CS:GO's while the materials it names are CS:GO's own: CS:GO's model is used "
+                              f"(as CS:GO showed in game). The map's copy: {own}")
+    return True
+
 @lru_cache(maxsize=500_000)
 def find_in_source1(rel: str):
-    """Search SOURCE1_ROOTS in order for rel (e.g. 'materials/x/y.vmt'). -> (abs path, root) or (None, None)."""
+    """Search SOURCE1_ROOTS in order for rel (e.g. 'materials/x/y.vmt'). -> (abs path, root) or (None, None).
+    A model file of a model CS:GO's own copy wins for (GAME_MODEL_WINS) is taken from SOURCE1_GAME_ROOT only."""
     rel = rel_norm(rel)
+    low = rel.lower()
+    if GAME_MODEL_WINS and low.startswith("models/"):
+        end = next((e for e in _MODEL_FILE_ENDS if low.endswith(e)), None)
+        if end and _game_model_wins(low[:-len(end)]):
+            p = find_ci(Path(_source1_game_root()), rel)
+            return (str(p), _source1_game_root()) if p is not None and p.is_file() else (None, None)
     variants = [rel]
     if "_" in rel:
         variants.append(rel.replace("_", " "))
@@ -1863,16 +2021,320 @@ def sync_skybox_lighting(main_paths):
     return out
 
 
-def _sky_vmat(mat):
-    """the material a .vmf material path ends up as in the vmap: toolsskybox -> SKY_OCCLUDER_MATERIAL when SKY_OCCLUDER is on"""
-    return SKY_OCCLUDER_MATERIAL if SKY_OCCLUDER and mat.lower() == "materials/tools/toolsskybox.vmat" else mat
+def skybox_water_probes(main_paths):
+    """WATER_SKYBOX_PROBES. In CS:GO the map's water and the 3D skybox's water were one material lit one way; in CS2 a water surface takes
+    its reflection (cubemap) and its fog lighting from the light probe volume it lies in. The lighting rebuild gives the main map its
+    volumes, and a 3D skybox map, compiled and lit on its own, had none: mg_piratewars' skybox sea came out darker than the same water
+    inside the map, with a line where the two meet. Each skybox map a main map's skybox_reference points to that has func_water and
+    no light probe volume gets one env_combined_light_probe_volume (the probe pass's own keys): the box of its water, PAD wider, from
+    the water's bottom (at most 256 below the surface) up to the top of the skybox's geometry (at most half the water's width above
+    the surface). Its cubemap is taken 16 units above the surface (what the water mirrors is the view from the surface: taken high
+    up, the horizon in it lies too low for the low reflections that make up most of a distant sea), above the middle of the water,
+    or above the middle of its largest piece that no other mesh's box holds (an island in the middle).
+    Made once: a skybox map with any probe volume is left alone (yours, or this one after you moved it). -> log lines"""
+    import importlib.util
+    out, total = [], 0
+    if importlib.util.find_spec("numpy") is None or importlib.util.find_spec("scipy") is None:
+        return ["# skybox water probes: skipped - needs numpy and scipy:  py -m pip install numpy scipy"]
+    import numpy as np
+    _bundled_lighting_passes(("lighting", "probes"))
+    probes = sys.modules["probes"]
+    done = set()
+    for vp in main_paths:
+        try:
+            m = _open_map(vp)
+        except Exception as ex:
+            out.append(f"# {os.path.basename(str(vp))}: cannot read ({ex})")
+            continue
+        refs = [m.P(e, "targetMapName") for e in m.by_class("skybox_reference") if m.P(e, "targetMapName")]
+        _keep_map(m, vp)
+        for rel in refs:
+            sp = Path(vp).parent.parent / rel.replace("\\", "/")
+            sn = sp.name
+            if str(sp).lower() in done or not sp.is_file():
+                continue                                 # (sync_skybox_lighting reports a reference to a missing map)
+            done.add(str(sp).lower())
+            try:
+                sm = _open_map(sp)
+            except Exception as ex:
+                out.append(f"# {sn}: cannot read ({ex})")
+                continue
+            boxes = [tuple(np.array(x, float) for x in b) for b in (sm.bounds(e) for e in sm.by_class("func_water")) if b]
+            have = sm.by_class(*probes.PROBE_CLASSES)
+            if not boxes or have:
+                _keep_map(sm, sp)
+                if boxes:
+                    out += [f"# {sn}", f"KEPT\t{len(have)} light probe volume(s)\talready in the skybox map: left alone"]
+                continue
+            w_lo = np.min([b[0] for b in boxes], axis=0)
+            w_hi = np.max([b[1] for b in boxes], axis=0)
+            surface = float(w_hi[2])                     # the highest water surface
+            bottom = float(min(max(b[0][2], b[1][2] - 256.0) for b in boxes))
+            top, solid = surface, []                     # solid: the boxes of the meshes that are not water
+            for n_, _p in sm.walk():
+                if sm.type(n_) == b"CMapMesh":
+                    faces = _mesh_faces_world(sm, n_)
+                    if not faces:
+                        continue
+                    A = np.asarray([q for _f, P, _fv, _mat in faces for q in P], float)
+                    top = max(top, float(A[:, 2].max()))
+                    if not any(_water_material(_mat)[0] for _f, P, _fv, _mat in faces):
+                        solid.append((A.min(axis=0), A.max(axis=0)))
+            top = max(min(top, surface + 0.5 * float(max(w_hi[0] - w_lo[0], w_hi[1] - w_lo[1]))), surface + 64.0)
+            mn = np.array([w_lo[0] - probes.PAD, w_lo[1] - probes.PAD, bottom])
+            mx = np.array([w_hi[0] + probes.PAD, w_hi[1] + probes.PAD, top])
+            oz = surface + min(16.0, (top - surface) / 2)
+            spots = [np.array([(w_lo[0] + w_hi[0]) / 2, (w_lo[1] + w_hi[1]) / 2, oz])]
+            spots += [np.array([(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2, oz])
+                      for b in sorted(boxes, key=lambda b: -float((b[1][0] - b[0][0]) * (b[1][1] - b[0][1])))]
+            free = [q for q in spots if not any(np.all(a - 8.0 <= q) and np.all(q <= b + 8.0) for a, b in solid)]
+            o = free[0] if free else spots[0]
+            props = dict(probes.PROPS, targetname="probes__skybox_water", box_mins="%f %f %f" % tuple(mn - o), box_maxs="%f %f %f" % tuple(mx - o))
+            sm.new_entity("env_combined_light_probe_volume", o, props)
+            try:
+                bak = _save_map(sm, sp, "skybox_water_probes")
+            except OSError as ex:
+                out.append(f"# {sn}: could not write ({ex}); close Hammer and rerun")
+                continue
+            total += 1
+            out += [f"# {sn}", f"PROBES\t{_fmt_box(mn, mx)}\tone env_combined_light_probe_volume (probes__skybox_water) around the skybox's "
+                               f"{len(boxes)} func_water, cubemap taken at {' '.join(f'{x:g}' for x in o)}"
+                               + ("" if free else ": CHECK in Hammer that this spot is in the open (every candidate lies inside another mesh's box)")]
+            print(f"  [SKYBOX WATER] {sn}: a light probe volume added around its water, as the main map's water has; original saved as {os.path.basename(bak)}")
+    out.insert(0, f"# 3D skybox maps with water: light probe volumes added: {total}")
+    return out
+
+
+def _level_rect(P, np):
+    """(x0, y0, x1, y1, z) when the polygon is a level, axis-aligned rectangle (extra corners along its edges allowed), else None"""
+    A = np.asarray(P, float)
+    if len(A) < 4 or float(np.ptp(A[:, 2])) > 0.01:
+        return None
+    x0, y0, x1, y1 = float(A[:, 0].min()), float(A[:, 1].min()), float(A[:, 0].max()), float(A[:, 1].max())
+    if x1 - x0 < 1e-3 or y1 - y0 < 1e-3:
+        return None
+    on = (np.minimum(abs(A[:, 0] - x0), abs(A[:, 0] - x1)) < 0.01) | (np.minimum(abs(A[:, 1] - y0), abs(A[:, 1] - y1)) < 0.01)
+    area = 0.5 * abs(float(np.dot(A[:, 0], np.roll(A[:, 1], -1)) - np.dot(A[:, 1], np.roll(A[:, 0], -1))))
+    if not on.all() or abs(area - (x1 - x0) * (y1 - y0)) > 1e-3 * (x1 - x0) * (y1 - y0):
+        return None
+    return (x0, y0, x1, y1, float(A[:, 2].mean()))
+
+
+def skybox_water_fill(main_paths):
+    """WATER_SKYBOX_FILL. A CS:GO 3D skybox sea is a ring: it starts where the map's water ends and leaves a hole under the map. CS:GO
+    never showed that hole. CS2 does: its sky walls show the 3D skybox below the water line too, and the map's water is clear over the
+    short way to such a wall, so along the map's edge there was a band of whatever the skybox holds inside the hole (mg_piratewars:
+    nothing, so the 2D sky's lower half, a smooth blue strip between the map's water and the skybox sea). csgo_water_fancy draws a 3D
+    skybox's water everywhere (only the map's own view cuts water by Map UV Min / Max), and CS2 maps with a sea in the skybox lay it
+    under the whole map. So: where the map has a level water surface, the skybox sea at that level meets it, and the skybox has no
+    water there, the skybox gets water there - a water brush like the ones beside it (their material on top, nodraw around, their
+    depth, their mesh settings), as a func_water of its own with the keys of the one it continues (in the world, when that water is
+    world geometry). Position in the skybox =
+    sky_camera + (map position - skybox_reference) / scale. Only level, axis-aligned rectangles are handled; a skybox with other
+    level water faces is listed and left alone. Rerun-safe: the hole is filled next time. -> log lines"""
+    import importlib.util
+    if importlib.util.find_spec("numpy") is None:
+        return ["# skybox water fill: skipped - needs numpy:  py -m pip install numpy"]
+    import numpy as np
+    _vmapedit, dmx = _bundled_vmapedit()
+    out, total, done = [], 0, set()
+    SNAP, TOLZ = 0.25, 0.25       # skybox units: an edge this close to an edge of the skybox's water is that edge; the same water level
+
+    def is_water(mat):
+        mat = str(mat)
+        return _water_material(mat)[0] or (mat.lower().endswith("_skybox.vmat") and _water_material(mat[:-12] + ".vmat")[0])
+
+    def level_water(mm):          # -> ([(x0, y0, x1, y1, z, material, parent node)], level water faces that are no such rectangle)
+        rects, odd = [], 0
+        for n_, par in mm.walk():
+            if mm.type(n_) != b"CMapMesh":
+                continue
+            for _f, P, _fv, mat in _mesh_faces_world(mm, n_):
+                if not is_water(mat):
+                    continue
+                A = np.asarray(P, float)
+                nn = _poly_normal_sum(A)
+                ln = float(np.linalg.norm(nn))
+                if ln < 1e-9 or nn[2] < 0.999 * ln:
+                    continue                             # only level faces seen from above
+                r = _level_rect(A, np)
+                if r is None:
+                    odd += 1
+                else:
+                    rects.append(r + (mat, par))
+        return rects, odd
+
+    for vp in main_paths:
+        try:
+            m = _open_map(vp)
+        except Exception as ex:
+            out.append(f"# {os.path.basename(str(vp))}: cannot read ({ex})")
+            continue
+        refs = [(m.P(e, "targetMapName"), np.array(m.origin(e), float)) for e in m.by_class("skybox_reference") if m.P(e, "targetMapName")]
+        main_rects, main_odd = level_water(m) if refs else ([], 0)
+        _keep_map(m, vp)
+        for rel, R in refs:
+            sp = Path(vp).parent.parent / rel.replace("\\", "/")
+            sn = sp.name
+            if str(sp).lower() in done or not sp.is_file() or not main_rects:
+                continue
+            done.add(str(sp).lower())
+            try:
+                sm = _open_map(sp)
+            except Exception as ex:
+                out.append(f"# {sn}: cannot read ({ex})")
+                continue
+            cams = sm.by_class("sky_camera")
+            s_rects, s_odd = level_water(sm) if cams else ([], 0)
+            if not s_rects:
+                _keep_map(sm, sp)
+                continue
+            if s_odd:
+                _keep_map(sm, sp)
+                out += [f"# {sn}", f"CHECK\t{s_odd} level water face(s) that are not axis-aligned rectangles\tleft alone: fill a hole under the map by hand"]
+                continue
+            C = np.array(sm.origin(cams[0]), float)
+            scale = float(_num(sm.P(cams[0], "scale", "16") or "16", 16.0)) or 16.0
+            cover = [r[:5] for r in s_rects]          # the skybox's level water, and what this run adds
+            new, rows = [], []
+            for x0, y0, x1, y1, z, _mat, _par in main_rects:
+                a = [C[0] + (x0 - R[0]) / scale, C[1] + (y0 - R[1]) / scale, C[0] + (x1 - R[0]) / scale, C[1] + (y1 - R[1]) / scale]
+                sz = C[2] + (z - R[2]) / scale
+                lvl = [r for r in s_rects if abs(r[4] - sz) <= TOLZ
+                       and r[0] <= a[2] + SNAP and r[2] >= a[0] - SNAP and r[1] <= a[3] + SNAP and r[3] >= a[1] - SNAP]
+                if not lvl:
+                    continue                             # no skybox water at this surface's level meets it
+                ex = sorted({r[0] for r in lvl} | {r[2] for r in lvl})
+                ey = sorted({r[1] for r in lvl} | {r[3] for r in lvl})
+                snap = lambda v, es: min(es, key=lambda q: abs(q - v)) if min(abs(q - v) for q in es) <= SNAP else v   # noqa: E731
+                a = [snap(a[0], ex), snap(a[1], ey), snap(a[2], ex), snap(a[3], ey)]
+                same = [c for c in cover if abs(c[4] - lvl[0][4]) <= TOLZ]
+                xs = sorted({a[0], a[2]} | {v for c in same for v in (c[0], c[2]) if a[0] < v < a[2]})
+                ys = sorted({a[1], a[3]} | {v for c in same for v in (c[1], c[3]) if a[1] < v < a[3]})
+                strips = []                              # free cells, joined along x, then along y
+                for j in range(len(ys) - 1):
+                    run = None
+                    for i in range(len(xs) - 1):
+                        cx, cy = (xs[i] + xs[i + 1]) / 2, (ys[j] + ys[j + 1]) / 2
+                        free = (xs[i + 1] - xs[i] > 0.01 and ys[j + 1] - ys[j] > 0.01
+                                and not any(c[0] <= cx <= c[2] and c[1] <= cy <= c[3] for c in same))
+                        if free and run is not None and abs(run[2] - xs[i]) < 1e-9:
+                            run[2] = xs[i + 1]
+                        elif free:
+                            run = [xs[i], ys[j], xs[i + 1], ys[j + 1]]
+                            strips.append(run)
+                        else:
+                            run = None
+                merged = []
+                for st in strips:
+                    q = next((g for g in merged if abs(g[0] - st[0]) < 1e-9 and abs(g[2] - st[2]) < 1e-9 and abs(g[3] - st[1]) < 1e-9), None)
+                    if q is not None:
+                        q[3] = st[3]
+                    else:
+                        merged.append(list(st))
+                zf, mat, par = lvl[0][4], lvl[0][5], lvl[0][6]
+                for g in merged:
+                    new.append((g, zf, mat, par))
+                    cover.append((g[0], g[1], g[2], g[3], zf))
+                    rows.append(f"FILL\t{mat}\t({g[0]:g} {g[1]:g})-({g[2]:g} {g[3]:g}) at z {zf:g}: {(g[2] - g[0]) * (g[3] - g[1]):.0f} sq units of the skybox "
+                                f"under the map's water ({(g[2] - g[0]) * scale:.0f} x {(g[3] - g[1]) * scale:.0f} map units) had no water")
+            if not new:
+                _keep_map(sm, sp)
+                continue
+            cache, n_ok = {}, 0
+            nd = "materials/tools/toolsnodraw.vmat"
+            for g, zf, mat, par in new:
+                # a water brush like the ones beside it: the surface on top, nodraw around and below, as deep as the water it continues
+                is_fw = par is not None and sm.type(par) == b"CMapEntity" and sm.cls(par) == "func_water"
+                pb = sm.bounds(par) if is_fw else None
+                zb = float(pb[0][2]) if pb and pb[0][2] < zf - 0.5 else zf - 16.0
+                x0, y0, x1, y1 = g
+                TB = dict(ua=[1.0, 0.0, 0.0, 0.0], us=0.25, va=[0.0, -1.0, 0.0, 0.0], vs=0.25)
+                SX = dict(ua=[0.0, 1.0, 0.0, 0.0], us=0.25, va=[0.0, 0.0, -1.0, 0.0], vs=0.25)
+                SY = dict(ua=[1.0, 0.0, 0.0, 0.0], us=0.25, va=[0.0, 0.0, -1.0, 0.0], vs=0.25)
+                q = lambda *pts: np.array(pts, float)   # noqa: E731
+                faces = [(q([x0, y0, zf], [x1, y0, zf], [x1, y1, zf], [x0, y1, zf]), mat, TB),
+                         (q([x0, y0, zb], [x0, y1, zb], [x1, y1, zb], [x1, y0, zb]), nd, TB),
+                         (q([x0, y0, zb], [x0, y0, zf], [x0, y1, zf], [x0, y1, zb]), nd, SX),
+                         (q([x1, y0, zb], [x1, y1, zb], [x1, y1, zf], [x1, y0, zf]), nd, SX),
+                         (q([x0, y0, zb], [x1, y0, zb], [x1, y0, zf], [x0, y0, zf]), nd, SY),
+                         (q([x0, y1, zb], [x0, y1, zf], [x1, y1, zf], [x1, y1, zb]), nd, SY)]
+                node, why = _mesh_from_faces(sm, dmx, faces, cache)
+                if node is None:
+                    rows.append(f"FAILED\t{mat}\tno mesh could be built ({why}): lay water under the map in the skybox by hand")
+                    continue
+                if is_fw:
+                    # a func_water of its own, as the water pass leaves one for every water brush (its POOLS rule), with the keys of the one beside it
+                    props = {a_[0].decode(): a_[2].decode("utf-8", "replace") for a_ in sm.props(par)["attrs"] if a_[1] == dmx.T_STR and a_[0] != b"classname"}
+                    for a_ in sm.E[next(c for c in sm.children(par) if sm.type(c) == b"CMapMesh")]["attrs"]:
+                        if a_[0] in (b"visexclude", b"physicsType", b"bakelighting", b"disableShadows", b"renderToCubemaps"):
+                            dmx.set_(sm.E[node], a_[0], a_[1], a_[2])
+                    host = sm.new_entity("func_water", [(x0 + x1) / 2, (y0 + y1) / 2, (zb + zf) / 2], props)
+                else:
+                    host = sm.world
+                dmx.geta(sm.E[host], b"children")[2].append(node)
+                n_ok += 1
+            if not n_ok:
+                _keep_map(sm, sp)
+                out += [f"# {sn}"] + rows
+                continue
+            try:
+                bak = _save_map(sm, sp, "skybox_water_fill")
+            except OSError as ex:
+                out.append(f"# {sn}: could not write ({ex}); close Hammer and rerun")
+                continue
+            total += n_ok
+            out += [f"# {sn}"] + rows
+            print(f"  [SKYBOX WATER] {sn}: water laid under the map's water ({n_ok} rectangle(s)); original saved as {os.path.basename(bak)}")
+    out.insert(0, f"# 3D skybox maps: rectangles of water added under the map's water: {total}")
+    return out
+
+
+_SKY_PLAIN = "materials/tools/toolsskybox.vmat"
+_SKY_OCCLUDER = b"materials/tools/toolsskybox_occluder.vmat"     # the drawn sky material (SKY_OCCLUDER_IN_CUBEMAPS)
+_SKY_CLIP_KNOWN = ("materials/tools/toolsinvisible.vmat", "materials/tools/toolsblockbullets_cs.vmat", "materials/tools/toolsblockbullets.vmat",
+                   "materials/tools/toolsplayerclip.vmat", "materials/tools/toolsclip.vmat")     # what SKY_CLIP_MATERIAL has been or may be
+_SKY_MATERIAL_USED = []
+
+
+def _sky_material(sky_map=False):
+    """the material of a sky face: plain toolsskybox in a 3D skybox map; SKY_MATERIAL in a playable map (plain toolsskybox when CS2's
+    files are indexed and do not have it, said once). None: SKY_MATERIAL is "" and sky faces of playable maps are left alone"""
+    if sky_map:
+        return _SKY_PLAIN
+    if not SKY_MATERIAL:
+        return None
+    if not _SKY_MATERIAL_USED:
+        ok = True
+        try:
+            ok = not cs2_vpk().loaded or cs2_file_exists(SKY_MATERIAL + "_c")
+        except Exception:
+            pass
+        if not ok:
+            print(f"  [WARN] sky: {SKY_MATERIAL} is not in the CS2 install; sky faces get {_SKY_PLAIN} (vis sees through them)")
+        _SKY_MATERIAL_USED.append(SKY_MATERIAL if ok else _SKY_PLAIN)
+    return _SKY_MATERIAL_USED[0]
+
+
+def _is_sky_vmat(mat):
+    """a .vmap material that is sky: toolsskybox, the sky occluder, SKY_MATERIAL, skyvisblocker (what 2026-12-11b set)"""
+    if isinstance(mat, bytes):
+        mat = mat.decode("utf-8", "replace")
+    ml = str(mat).lower()
+    return ml.startswith(("materials/tools/toolsskybox", "materials/tools/skyvisblocker")) or (bool(SKY_MATERIAL) and ml == SKY_MATERIAL.lower())
+
+
+def _sky_vmat(mat, sky_map=False):
+    """the material a .vmf material path ends up as in the vmap: toolsskybox -> _sky_material() (the map type decides)"""
+    return (_sky_material(sky_map) or mat) if mat.lower() == _SKY_PLAIN else mat
 
 
 def restore_skybox_shell(sky_paths, vmf_path):
     """Valve's importer drops the faces of a brush nobody can see from inside the map: the nodraw sides of the 3D skybox's walls (and of any
     tool brush - clip, nodraw - in it) never reach the .vmap; only the sky-facing side is left. In each 3D skybox map (Map Type 3D Skybox, made
     by SKYBOX_SPLIT) every axis-aligned box brush of the .vmf's skybox that has only tool materials and is missing a side is rebuilt whole:
-    one box mesh with the .vmf's material, texture axes and scale on every side (moved with the skybox, texture kept in place). The faces the
+    one box mesh with the .vmf's material (sky stays plain toolsskybox in a 3D skybox map, see SKY_MATERIAL), texture axes and scale
+    on every side (moved with the skybox, texture kept in place). The faces the
     importer did keep of that brush are deleted from their meshes so nothing is doubled. Rerun-safe (a box with all its sides is left alone).
     -> log lines"""
     import numpy as np
@@ -1940,7 +2402,8 @@ def restore_skybox_shell(sky_paths, vmf_path):
             got = []
             for n, (polys, mats, off) in meshes.items():
                 for i, q in enumerate(polys):
-                    if mats[q["attrs"].get("materialindex:0", 0)].lower() not in (mat, _sky_vmat(mat)):
+                    _ml = mats[q["attrs"].get("materialindex:0", 0)].lower()
+                    if _ml != mat and not (_is_sky_vmat(mat) and _is_sky_vmat(_ml)):
                         continue
                     P = np.array([c["pos"] for c in q["corners"]]) + off
                     if np.abs(P[:, k] - plane).max() < 0.5 and all(P[:, j].min() >= blo[j] - 1 and P[:, j].max() <= bhi[j] + 1 for j in o_):
@@ -1967,7 +2430,7 @@ def restore_skybox_shell(sky_paths, vmf_path):
                 nw = sum(_cross3(P[i], P[(i + 1) % 4]) for i in range(4))
                 if nw[k] * sg < 0:
                     P = P[::-1]                      # winding: the face normal points out of the box
-                mat = _sky_vmat("materials/" + x["mat"] + ".vmat")
+                mat = _sky_vmat("materials/" + x["mat"] + ".vmat", sky_map=True)
                 if mat not in mats:
                     mats.append(mat)
                 ua, va = list(x["ua"]), list(x["va"])
@@ -2136,9 +2599,9 @@ def rename_plus_refs(vmap_paths, backup_dir):
 _BUNDLED_VMAP_MODULES = {'dmx': '"""Read/write Source 2 binary DMX (encoding binary 9) - the .vmap format.\n\ndoc = dmx.load(path) -> Doc with .header, .prefix (list of attr lists), .elements\nElement = dict(type=bytes, name=bytes, guid=bytes(16), attrs=list[[name, type, value]])\nElement references are ints (index into doc.elements), -1 = null.\n"""\nimport struct\n\nT_ELEM, T_INT, T_FLOAT, T_BOOL, T_STR, T_BIN, T_TIME, T_COLOR, T_V2, T_V3, T_V4, T_QANG, T_QUAT, T_MAT, T_U64, T_U8 = range(1, 17)\nARR = 32\n_fix = {T_INT: (\'<i\', 4), T_FLOAT: (\'<f\', 4), T_BOOL: (\'<?\', 1), T_TIME: (\'<i\', 4), T_COLOR: (\'<4B\', 4), T_V2: (\'<2f\', 8),\n        T_V3: (\'<3f\', 12), T_V4: (\'<4f\', 16), T_QANG: (\'<3f\', 12), T_QUAT: (\'<4f\', 16), T_MAT: (\'<16f\', 64), T_U64: (\'<Q\', 8), T_U8: (\'<B\', 1)}\n\nclass R:\n    def __init__(s, d, p=0): s.d = d; s.p = p\n    def i(s): v = struct.unpack_from(\'<i\', s.d, s.p)[0]; s.p += 4; return v\n    def b(s): v = s.d[s.p]; s.p += 1; return v\n    def cstr(s): e = s.d.index(b\'\\0\', s.p); v = s.d[s.p:e]; s.p = e + 1; return v\n    def raw(s, n): v = s.d[s.p:s.p + n]; s.p += n; return v\n    def fmt(s, f, n):\n        v = struct.unpack_from(f, s.d, s.p); s.p += n\n        return v[0] if len(v) == 1 else list(v)\n\nclass Doc:\n    def __init__(s): s.header = b\'\'; s.prefix = []; s.elements = []\n\ndef _read_val(r, t, strtab, inline_str):\n    if t == T_ELEM:\n        v = r.i()\n        if v == -2: return (\'guid\', r.cstr())\n        return v\n    if t == T_STR: return r.cstr() if inline_str else strtab[r.i()]\n    if t == T_BIN: n = r.i(); return r.raw(n)\n    f, n = _fix[t]; return r.fmt(f, n)\n\n_ARRF = {t: (f[1:-1] or \'1\', f[-1], n) for t, (f, n) in _fix.items()}   # type -> (values per item, struct letter, item size)\n\ndef _read_attr(r, strtab, inline_str):\n    t = r.b()\n    if t > ARR:\n        n = r.i(); bt = t - ARR\n        if bt == T_STR:  # string arrays are always inline\n            return t, [r.cstr() for _ in range(n)]\n        if bt in _ARRF:  # fixed-size items: one unpack for the whole array\n            k, c, sz = _ARRF[bt]; k = int(k)\n            v = struct.unpack_from(\'<%d%s\' % (n * k, c), r.d, r.p); r.p += n * sz\n            return t, list(v) if k == 1 else [list(v[j:j + k]) for j in range(0, n * k, k)]\n        return t, [_read_val(r, bt, strtab, inline_str) for _ in range(n)]\n    return t, _read_val(r, t, strtab, inline_str)\n\ndef loads(d):\n    # Python\'s cycle collector is paused while the file is read: reading makes millions of lists and nothing to collect, and the\n    # collector walking them over and over (and every map already open) was more than half of the read\n    import gc\n    on = gc.isenabled(); gc.disable()\n    try:\n        return _loads(d)\n    finally:\n        if on: gc.enable()\n\ndef _loads(d):\n    doc = Doc(); e = d.index(b\'\\n\\x00\'); doc.header = d[:e + 1]\n    r = R(d, e + 2)\n    for _ in range(r.i()):\n        attrs = []\n        for _ in range(r.i()):\n            name = r.cstr(); t, v = _read_attr(r, None, True); attrs.append([name, t, v])\n        doc.prefix.append(attrs)\n    strtab = [r.cstr() for _ in range(r.i())]\n    n = r.i()\n    for _ in range(n):\n        doc.elements.append({\'type\': strtab[r.i()], \'name\': strtab[r.i()], \'guid\': r.raw(16), \'attrs\': []})\n    for el in doc.elements:\n        for _ in range(r.i()):\n            name = strtab[r.i()]; t, v = _read_attr(r, strtab, False); el[\'attrs\'].append([name, t, v])\n    if r.p != len(d): raise ValueError(\'trailing data %d/%d\' % (r.p, len(d)))\n    return doc\n\ndef load(path): return loads(open(path, \'rb\').read())\n\ndef _w_val(out, t, v, sidx, inline):\n    if t == T_ELEM:\n        if isinstance(v, tuple): out += struct.pack(\'<i\', -2) + v[1] + b\'\\0\'\n        else: out += struct.pack(\'<i\', v)\n    elif t == T_STR: out += (v + b\'\\0\') if inline else struct.pack(\'<i\', sidx[v])\n    elif t == T_BIN: out += struct.pack(\'<i\', len(v)) + v\n    else:\n        f, n = _fix[t]; out += struct.pack(f, *(v if isinstance(v, (list, tuple)) else [v]))\n\ndef _w_attr(out, t, v, sidx, inline):\n    out.append(t)\n    if t > ARR:\n        out += struct.pack(\'<i\', len(v)); bt = t - ARR\n        if bt in _ARRF and v:  # fixed-size items: one pack for the whole array (same bytes as item by item)\n            k, c, _sz = _ARRF[bt]; k = int(k)\n            try:\n                flat = v if k == 1 else [y for x in v for y in x]\n                if len(flat) == len(v) * k:\n                    out += struct.pack(\'<%d%s\' % (len(flat), c), *flat)\n                    return\n            except (struct.error, TypeError):\n                pass\n        for x in v:\n            if bt == T_STR: out += x + b\'\\0\'\n            else: _w_val(out, bt, x, sidx, inline)\n    else: _w_val(out, t, v, sidx, inline)\n\n_PK = {t: struct.Struct(f).pack for t, (f, n) in _fix.items()}\n_PI = struct.Struct(\'<i\').pack\n_SCALAR = frozenset((T_INT, T_FLOAT, T_BOOL, T_TIME, T_U64, T_U8))\n\ndef dumps(doc):\n    strs = []; sidx = {}\n    def add(s):\n        if s not in sidx: sidx[s] = len(strs); strs.append(s)\n    for el in doc.elements:\n        add(el[\'type\']); add(el[\'name\'])\n        for name, t, v in el[\'attrs\']:\n            add(name)\n            if t == T_STR: add(v)\n    out = bytearray(doc.header + b\'\\0\')\n    out += struct.pack(\'<i\', len(doc.prefix))\n    for attrs in doc.prefix:\n        out += struct.pack(\'<i\', len(attrs))\n        for name, t, v in attrs: out += name + b\'\\0\'; _w_attr(out, t, v, None, True)\n    out += struct.pack(\'<i\', len(strs))\n    for s in strs: out += s + b\'\\0\'\n    out += struct.pack(\'<i\', len(doc.elements))\n    for el in doc.elements: out += struct.pack(\'<ii\', sidx[el[\'type\']], sidx[el[\'name\']]) + el[\'guid\']\n    # the attributes: the same bytes as _w_attr writes, the common kinds (one number, a string, an element, an array of numbers or\n    # vectors) packed here without a call per value (a .vmap has about 600 000 attributes and is written dozens of times a run)\n    pi, pk, scalar, arrf, tup, lst = _PI, _PK, _SCALAR, _ARRF, tuple, list\n    parts = [bytes(out)]; ap = parts.append\n    for el in doc.elements:\n        attrs = el[\'attrs\']\n        ap(pi(len(attrs)))\n        for name, t, v in attrs:\n            if t in scalar and type(v) is not lst and type(v) is not tup:\n                ap(pi(sidx[name]) + bytes((t,)) + pk[t](v))\n            elif t == T_STR:\n                ap(pi(sidx[name]) + b\'\\x05\' + pi(sidx[v]))\n            elif t == T_ELEM and type(v) is not tup:\n                ap(pi(sidx[name]) + b\'\\x01\' + pi(v))\n            else:\n                tmp = bytearray(pi(sidx[name])); _w_attr(tmp, t, v, sidx, False); ap(bytes(tmp))\n    return b\'\'.join(parts)\n\n# ---- helpers ----\ndef get(el, name, default=None):\n    for a in el[\'attrs\']:\n        if a[0] == name: return a[2]\n    return default\ndef geta(el, name):\n    for a in el[\'attrs\']:\n        if a[0] == name: return a\n    return None\ndef set_(el, name, t, v):\n    a = geta(el, name)\n    if a: a[1] = t; a[2] = v\n    else: el[\'attrs\'].append([name, t, v])\ndef delete(el, name): el[\'attrs\'] = [a for a in el[\'attrs\'] if a[0] != name]\n', 'kv2': '"""Parse DMX keyvalues2 text (what Valve\'s importer writes for the main .vmap) into a dmx.Doc,\nso it can be edited and saved as binary 9 like Hammer does."""\nimport re, uuid\nimport dmx\n\nTYPES = {\'element\': 1, \'int\': 2, \'float\': 3, \'bool\': 4, \'string\': 5, \'binary\': 6, \'time\': 7, \'color\': 8, \'vector2\': 9,\n         \'vector3\': 10, \'vector4\': 11, \'qangle\': 12, \'quaternion\': 13, \'matrix\': 14, \'uint64\': 15, \'uint8\': 16}\n_tok = re.compile(r\'"((?:[^"\\\\]|\\\\.)*)"|([{}\\[\\],])|//[^\\n]*|(\\S+)\')\n\ndef _unesc(s): return s.replace(\'\\\\"\', \'"\').replace(\'\\\\n\', \'\\n\').replace(\'\\\\t\', \'\\t\').replace(\'\\\\\\\\\', \'\\\\\')\n\ndef _scalar(t, s):\n    if t == 2: return int(s)\n    if t == 3: return float(s)\n    if t == 4: return s.strip() not in (\'0\', \'false\', \'\')\n    if t == 5: return _unesc(s).encode(\'utf-8\')\n    if t == 6: return bytes.fromhex(\'\'.join(s.split()))\n    if t == 7: return int(round(float(s) * 10000))\n    if t == 8: return [int(x) for x in s.split()]\n    if t in (9, 10, 11, 12, 13, 14): return [float(x) for x in s.split()]\n    if t == 15: return int(s, 16) if s.lower().startswith(\'0x\') else int(s)\n    if t == 16: return int(s)\n    raise ValueError(t)\n\ndef loads(text):\n    if isinstance(text, bytes): text = text.decode(\'utf-8\')\n    nl = text.index(\'\\n\')\n    toks = [(m.group(1) is not None, m.group(1) if m.group(1) is not None else (m.group(2) or m.group(3))) for m in _tok.finditer(text, nl + 1)\n            if m.group(1) is not None or m.group(2) or m.group(3)]\n    pos = [0]\n    def nxt(): t = toks[pos[0]]; pos[0] += 1; return t\n    def peek(): return toks[pos[0]] if pos[0] < len(toks) else (False, None)\n    elements = []; by_id = {}; refs = []   # refs: (element index, attr index, list index or None, guid)\n    def parse_element(etype):\n        q, b = nxt(); assert b == \'{\', b\n        idx = len(elements); el = {\'type\': etype.encode(), \'name\': b\'\', \'guid\': b\'\', \'attrs\': []}; elements.append(el)\n        while True:\n            q, name = nxt()\n            if not q and name == \'}\': break\n            q2, typ = nxt()\n            if typ == \'elementid\':\n                _, v = nxt(); g = uuid.UUID(v).bytes; el[\'guid\'] = g; by_id[g] = idx; continue\n            if typ.endswith(\'_array\'):\n                bt = TYPES[typ[:-6]]; nxt()  # [\n                vals = []\n                while True:\n                    qv, v = nxt()\n                    if not qv and v == \']\': break\n                    if not qv and v == \',\': continue\n                    if bt == 1:\n                        if v == \'element\':\n                            _, g = nxt()\n                            if g: refs.append((idx, len(el[\'attrs\']), len(vals), uuid.UUID(g).bytes)); vals.append(-1)\n                            else: vals.append(-1)\n                        else: vals.append(parse_element(v))\n                    else: vals.append(_scalar(bt, v))\n                el[\'attrs\'].append([name.encode(), bt + 32, vals]); continue\n            if typ in TYPES:\n                t = TYPES[typ]; _, v = nxt()\n                if t == 1:\n                    if v: refs.append((idx, len(el[\'attrs\']), None, uuid.UUID(v).bytes))\n                    el[\'attrs\'].append([name.encode(), 1, -1]); continue\n                if name == \'name\' and t == 5: el[\'name\'] = _unesc(v).encode(\'utf-8\'); continue\n                el[\'attrs\'].append([name.encode(), t, _scalar(t, v)]); continue\n            # inline element: "attr" "ElementType" { ... }\n            el[\'attrs\'].append([name.encode(), 1, parse_element(typ)])\n        return idx\n    tops = []\n    while pos[0] < len(toks):\n        q, etype = nxt(); tops.append(parse_element(etype))\n    for ei, ai, li, g in refs:\n        j = by_id.get(g, -1)\n        if li is None: elements[ei][\'attrs\'][ai][2] = j\n        else: elements[ei][\'attrs\'][ai][2][li] = j\n    # binary layout: root element first, $prefix_element$ second\n    root = next(i for i in tops if elements[i][\'type\'] == b\'CMapRootElement\')\n    pre = [i for i in tops if elements[i][\'type\'] == b\'$prefix_element$\']\n    order = [root] + pre + [i for i in range(len(elements)) if i != root and i not in pre]\n    remap = {o: n for n, o in enumerate(order)}\n    doc = dmx.Doc(); doc.header = b\'<!-- dmx encoding binary 9 format vmap 40 -->\\n\'\n    for o in order:\n        e = elements[o]; attrs = []\n        for n, t, v in e[\'attrs\']:\n            if t == 1: v = remap[v] if v >= 0 else -1\n            elif t == 33: v = [remap[x] if x >= 0 else -1 for x in v]\n            attrs.append([n, t, v])\n        doc.elements.append({**e, \'attrs\': attrs})\n    doc.prefix = [[list(a) for a in doc.elements[1][\'attrs\']]] if pre else []\n    return doc\n', 'vmapedit': '"""Edit Hammer 5 .vmap files (binary DMX) without Hammer."""\nimport os, random, math\nimport dmx\nfrom dmx import T_ELEM, T_INT, T_FLOAT, T_BOOL, T_STR, T_V3, T_QANG, T_U64, ARR\n\ndef guid(): return bytes(random.getrandbits(8) for _ in range(16))\n\nclass Map:\n    def __init__(s, path=None, data=None):\n        s.path = path\n        raw = data if data is not None else open(path, \'rb\').read()\n        if b\'encoding keyvalues2\' in raw[:80]:\n            import kv2; s.doc = kv2.loads(raw)\n        else:\n            s.doc = dmx.loads(raw)\n        s.E = s.doc.elements\n        s.root = next(i for i, e in enumerate(s.E) if e[\'type\'] == b\'CMapRootElement\')\n        s.world = dmx.get(s.E[s.root], b\'world\')\n\n    # ---------- basic element access ----------\n    def g(s, i, k, d=None): return dmx.get(s.E[i], k, d)\n    def type(s, i): return s.E[i][\'type\']\n    def children(s, i): return s.g(i, b\'children\') or []\n    def walk(s, i=None, parent=None):\n        """yield (node, parent) for every node under i (default world), depth first"""\n        i = s.world if i is None else i\n        stack = [(i, iter(s.children(i)))]\n        while stack:\n            p, it = stack[-1]\n            for c in it:\n                yield c, p\n                stack.append((c, iter(s.children(c))))\n                break\n            else:\n                stack.pop()\n    def entities(s):\n        return [n for n, _ in s.walk() if s.type(n) == b\'CMapEntity\']\n    def parent_of(s):\n        return {n: p for n, p in s.walk()}\n\n    # ---------- entity properties ----------\n    def props(s, i): return s.E[s.g(i, b\'entity_properties\')]\n    def P(s, i, k, d=None):\n        v = dmx.get(s.props(i), k.encode() if isinstance(k, str) else k)\n        return d if v is None else v.decode(\'utf-8\', \'replace\')\n    def setp(s, i, k, v):\n        k = k.encode() if isinstance(k, str) else k\n        v = v.encode() if isinstance(v, str) else v\n        dmx.set_(s.props(i), k, T_STR, v)\n    def delp(s, i, k): dmx.delete(s.props(i), k.encode() if isinstance(k, str) else k)\n    def cls(s, i): return s.P(i, \'classname\', \'\')\n    def name(s, i): return s.P(i, \'targetname\', \'\')\n    def origin(s, i): return list(s.g(i, b\'origin\', [0, 0, 0]))\n    def by_class(s, *c): return [e for e in s.entities() if s.cls(e) in c]\n\n    # ---------- connections ----------\n    def conns(s, i): return [s.E[c] for c in s.g(i, b\'connectionsData\') or []]\n    def conn_tuple(s, c):\n        return (dmx.get(c, b\'outputName\').decode(), dmx.get(c, b\'targetName\').decode(), dmx.get(c, b\'inputName\').decode(),\n                dmx.get(c, b\'overrideParam\').decode(), round(dmx.get(c, b\'delay\'), 3), dmx.get(c, b\'timesToFire\'))\n    def add_conn(s, i, out, target, inp, param=\'\', delay=0.0, times=-1):\n        c = s.new_el(b\'DmeConnectionData\', [\n            [b\'outputName\', T_STR, out.encode()], [b\'targetType\', T_INT, 7], [b\'targetName\', T_STR, target.encode()],\n            [b\'inputName\', T_STR, inp.encode()], [b\'overrideParam\', T_STR, param.encode()],\n            [b\'delay\', T_FLOAT, float(delay)], [b\'timesToFire\', T_INT, int(times)]])\n        dmx.geta(s.E[i], b\'connectionsData\')[2].append(c)\n        return c\n    def all_conns(s):\n        for e in s.entities():\n            for c in s.conns(e): yield e, c\n\n    # ---------- creation ----------\n    def new_el(s, typ, attrs, name=b\'\'):\n        s.E.append({\'type\': typ, \'name\': name, \'guid\': guid(), \'attrs\': attrs}); return len(s.E) - 1\n    def next_node_id(s):\n        """1 + the highest nodeID in the map. Remembers the highest found so far and scans only elements added since\n        (nodeIDs are only written when an element is created), not the whole map on every new entity"""\n        seen, m = getattr(s, \'_nid\', (0, 0))\n        if seen > len(s.E): seen, m = 0, 0           # element list replaced (prune): scan it all again\n        for e in s.E[seen:]:\n            v = dmx.get(e, b\'nodeID\')\n            if isinstance(v, int) and v > m: m = v\n        s._nid = (len(s.E), m)\n        return m + 1\n    def new_entity(s, classname, origin, props, angles=(0, 0, 0), parent=None):\n        pin = s.new_el(b\'DmElement\', [[b\'referenceName\', T_STR, b\'\'], [b\'targetReferenceID\', T_U64, 0], [b\'offsetOrigin\', T_V3, [0.0, 0.0, 0.0]],\n                                     [b\'offsetAngles\', T_QANG, [0.0, 0.0, 0.0]], [b\'pinAngles\', T_BOOL, True], [b\'twoWay\', T_BOOL, False]])\n        plug = s.new_el(b\'DmePlugList\', [[b\'names\', 37, []], [b\'dataTypes\', 34, []], [b\'plugTypes\', 34, []], [b\'descriptions\', 37, []]])\n        pr = [[b\'classname\', T_STR, classname.encode()]] + [[k.encode(), T_STR, str(v).encode()] for k, v in props.items()]\n        pe = s.new_el(b\'EditGameClassProps\', pr)\n        e = s.new_el(b\'CMapEntity\', [\n            [b\'nodeID\', T_INT, s.next_node_id()], [b\'referenceID\', T_U64, random.getrandbits(63)], [b\'children\', ARR + T_ELEM, []],\n            [b\'variableTargetKeys\', ARR + T_STR, []], [b\'variableNames\', ARR + T_STR, []], [b\'relayPlugData\', T_ELEM, plug],\n            [b\'connectionsData\', ARR + T_ELEM, []], [b\'entity_properties\', T_ELEM, pe], [b\'hitNormal\', T_V3, [0.0, 0.0, 1.0]],\n            [b\'isProceduralEntity\', T_BOOL, False], [b\'origin\', T_V3, [float(x) for x in origin]], [b\'angles\', T_QANG, [float(x) for x in angles]],\n            [b\'scales\', T_V3, [1.0, 1.0, 1.0]], [b\'transformLocked\', T_BOOL, False], [b\'transformPin\', T_ELEM, pin],\n            [b\'force_hidden\', T_BOOL, False], [b\'editorOnly\', T_BOOL, False], [b\'customVisGroup\', T_STR, b\'\'],\n            [b\'randomSeed\', T_INT, random.randint(1, 2**31 - 1)]])\n        dmx.geta(s.E[parent if parent is not None else s.world], b\'children\')[2].append(e)\n        return e\n    def remove_node(s, i):\n        for n, p in list(s.walk()):\n            if n == i:\n                a = dmx.geta(s.E[p], b\'children\'); a[2] = [x for x in a[2] if x != i]; return True\n        return False\n\n    # ---------- copying between maps ----------\n    def import_subtree(s, other, i, memo, node_id):\n        """deep-copy element i (and everything it references) from Map `other` into this map"""\n        if i in memo: return memo[i]\n        src = other.E[i]\n        if src[\'type\'] in (b\'CMapRootElement\', b\'CMapWorld\'):\n            raise ValueError(\'refusing to copy root/world\')\n        j = len(s.E); memo[i] = j\n        s.E.append({\'type\': src[\'type\'], \'name\': src[\'name\'], \'guid\': guid(), \'attrs\': []})\n        attrs = []\n        for name, t, v in src[\'attrs\']:\n            if t == T_ELEM and isinstance(v, int) and v >= 0: v = s.import_subtree(other, v, memo, node_id)\n            elif t == ARR + T_ELEM: v = [s.import_subtree(other, x, memo, node_id) if isinstance(x, int) and x >= 0 else x for x in v]\n            elif name == b\'nodeID\' and t == T_INT: v = node_id[0]; node_id[0] += 1\n            elif isinstance(v, list): v = list(v)\n            attrs.append([name, t, v])\n        s.E[j][\'attrs\'] = attrs\n        return j\n\n    # ---------- bounds ----------\n    def mesh_points(s, mesh_node):\n        """world-space vertex positions of a CMapMesh (mesh nodes keep local verts + node origin)"""\n        md = s.g(mesh_node, b\'meshData\')\n        if md is None: return []\n        vdata = s.g(md, b\'vertexData\')\n        o = s.g(mesh_node, b\'origin\', [0, 0, 0]); ang = s.g(mesh_node, b\'angles\', [0, 0, 0]); sc = s.g(mesh_node, b\'scales\', [1, 1, 1])\n        pts = []\n        for st in s.g(vdata, b\'streams\') or []:\n            if s.E[st][\'name\'].startswith(b\'position\'):\n                for p in s.g(st, b\'data\'):\n                    pts.append(xform([p[0] * sc[0], p[1] * sc[1], p[2] * sc[2]], o, ang))\n        return pts\n    def bounds(s, node):\n        pts = []\n        stack = [node]\n        while stack:\n            n = stack.pop()\n            if s.type(n) == b\'CMapMesh\': pts += s.mesh_points(n)\n            stack += s.children(n)\n        if not pts: return None\n        return [min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)]\n\n    # ---------- save ----------\n    def prune(s):\n        """drop elements no longer reachable from the root / prefix; returns how many were removed"""\n        keep = set(); stack = [s.root]\n        stack += [i for i, e in enumerate(s.E) if e[\'type\'] == b\'$prefix_element$\']\n        while stack:\n            i = stack.pop()\n            if i in keep: continue\n            keep.add(i)\n            for _, t, v in s.E[i][\'attrs\']:\n                if t == T_ELEM and isinstance(v, int) and v >= 0: stack.append(v)\n                elif t == ARR + T_ELEM: stack += [x for x in v if isinstance(x, int) and x >= 0]\n        order = [i for i in range(len(s.E)) if i in keep]\n        remap = {o: n for n, o in enumerate(order)}\n        newE = []\n        for i in order:\n            e = s.E[i]; attrs = []\n            for name, t, v in e[\'attrs\']:\n                if t == T_ELEM and isinstance(v, int) and v >= 0: v = remap[v]\n                elif t == ARR + T_ELEM: v = [remap[x] if isinstance(x, int) and x >= 0 else x for x in v]\n                attrs.append([name, t, v])\n            newE.append({**e, \'attrs\': attrs})\n        removed = len(s.E) - len(newE)\n        s.doc.elements = s.E = newE; s.root = remap[s.root]; s.world = remap[s.world]\n        s._nid = (0, 0)\n        return removed\n    def dumps(s):\n        out = dmx.dumps(s.doc); dmx.loads(out); return out\n    def save(s, path):\n        out = s.dumps(); os.makedirs(os.path.dirname(path), exist_ok=True); open(path, \'wb\').write(out); return len(out)\n\n# ---------- math ----------\ndef rot_matrix(ang):\n    p, y, r = [math.radians(a) for a in ang]\n    sp, cp, sy, cy, sr, cr = math.sin(p), math.cos(p), math.sin(y), math.cos(y), math.sin(r), math.cos(r)\n    # Source QAngle (pitch, yaw, roll) -> forward/left/up columns\n    return [[cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy],\n            [cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy],\n            [-sp, sr * cp, cr * cp]]\ndef xform(p, o, ang):\n    if not any(ang): return [p[0] + o[0], p[1] + o[1], p[2] + o[2]]\n    m = rot_matrix(ang)\n    return [m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + o[r] for r in range(3)]\ndef angle_fwd(ang):\n    m = rot_matrix(ang); return [m[0][0], m[1][0], m[2][0]]\n'}
 # The lighting passes (stationary lights, light probes, vis hints, large-face splitting), bundled from rebuild_lighting.py /
 # skink52's cs2portdocs tools. They need numpy + scipy and are only loaded by the lighting rebuild and the radar.
-_BUNDLED_VMAP_MODULES['lighting'] = '"""Stationary (dynamic) light pass.\n\nCS:GO lights import as Static (directlight 1, baked only), so weapons / players render black. This picks a minimal set of lights\nper sealed compartment and switches them to directlight 3 (Stationary: dynamic direct light, baked shadows; max 4 may overlap), with ranges trimmed so no point in the map is\ninside more than MAX_OVERLAP stationary lights. Compartments come from voxelising the world geometry and flood-filling\nthe empty space; compartments that see sky (moondome / skybox) count as lit by light_environment when the map has one.\n"""\nimport collections\nimport numpy as np\nimport dmx\n\nTOOL_PASS = (\'materials/tools/toolstrigger\', \'materials/tools/toolsclip\', \'materials/tools/toolsplayerclip\', \'materials/tools/toolsnpcclip\',\n             \'materials/tools/toolsinvisible\', \'materials/tools/toolsinvisibleladder\', \'materials/tools/toolsareaportal\', \'materials/tools/toolsoccluder\',\n             \'materials/tools/toolshint\', \'materials/tools/toolsskip\', \'materials/tools/toolsfog\', \'materials/tools/toolslight\', \'materials/tools/toolsblocklight\',\n             \'materials/tools/toolsblock_los\', \'materials/tools/toolsbuyzone\', \'materials/tools/toolsbombsite\')\nMAX_OVERLAP = 4\nLIGHT_CLASSES = (\'light_omni2\', \'light_spot\', \'light_barn\', \'light_rect\', \'light_capsule\', \'light_omni\', \'light_ortho\')\n\n_POLY_CACHE = None      # {(id(map), node): polygons} while share_polys(True): the probe, stationary-light and vis passes read the same meshes\n_VOX_CACHE = None       # while share_polys(True): the last grid voxelise() made (polygons, voxel size, origin, shape, grid)\n_LAB_CACHE = None       # while share_polys(True): (grid, labels, count) a pass labelled with share=True, for the next label_empty of the same grid\n\ndef share_polys(on):\n    """while on, mesh_polys returns each mesh\'s polygons from one extraction (only while no pass changes mesh geometry), world_polys\n    the same list every time, and voxelise the grid it already made for that list on the same grid"""\n    global _POLY_CACHE, _VOX_CACHE, _LAB_CACHE\n    _POLY_CACHE = {} if on else None\n    _VOX_CACHE = None\n    _LAB_CACHE = None\n\ndef mesh_polys(m, node):\n    """[(material, [p0, p1, ...])] for a CMapMesh, world space"""\n    if _POLY_CACHE is None:\n        return _mesh_polys(m, node)\n    k = (id(m), node)\n    r = _POLY_CACHE.get(k)\n    if r is None:\n        r = _POLY_CACHE[k] = _mesh_polys(m, node)\n    return r\n\ndef _mesh_polys(m, node):\n    """[(material, [p0, p1, ...])] for a CMapMesh, world space"""\n    md = m.g(node, b\'meshData\')\n    if md is None: return []\n    E = m.E\n    get = lambda k: dmx.get(E[md], k)\n    vdi, evi, eni, fei, fdi = get(b\'vertexDataIndices\'), get(b\'edgeVertexIndices\'), get(b\'edgeNextIndices\'), get(b\'faceEdgeIndices\'), get(b\'faceDataIndices\')\n    mats = [x.decode().lower() for x in get(b\'materials\') or []]\n    pos = None; matidx = None\n    for st in dmx.get(E[get(b\'vertexData\')], b\'streams\'):\n        if E[st][\'name\'].startswith(b\'position\'): pos = dmx.get(E[st], b\'data\')\n    for st in dmx.get(E[get(b\'faceData\')], b\'streams\'):\n        if E[st][\'name\'].startswith(b\'materialindex\'): matidx = dmx.get(E[st], b\'data\')\n    if pos is None or not fei: return []\n    o = m.g(node, b\'origin\', [0, 0, 0])\n    out = []\n    for f, e0 in enumerate(fei):\n        loop = []; e = e0\n        for _ in range(64):\n            v = evi[e]; p = pos[vdi[v]]; loop.append((p[0] + o[0], p[1] + o[1], p[2] + o[2]))\n            e = eni[e]\n            if e == e0: break\n        mi = matidx[fdi[f]] if matidx else 0\n        out.append((mats[mi] if mi < len(mats) else \'\', loop))\n    return out\n\ndef world_polys(m):\n    """polygons of world geometry (meshes not inside entities)"""\n    if _POLY_CACHE is not None and (\'world\', id(m)) in _POLY_CACHE:\n        return _POLY_CACHE[(\'world\', id(m))]\n    polys = []\n    def walk(n):\n        for c in m.children(n):\n            t = m.type(c)\n            if t == b\'CMapMesh\': polys.extend(mesh_polys(m, c))\n            elif t == b\'CMapGroup\': walk(c)\n    walk(m.world)\n    if _POLY_CACHE is not None: _POLY_CACHE[(\'world\', id(m))] = polys\n    return polys\n\n\n_BARY = {}\ndef _bary(n):\n    """the barycentric sample grid every triangle with n steps uses (as the per-triangle meshgrid / linspace did)"""\n    r = _BARY.get(n)\n    if r is None:\n        u, w = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n))\n        k = (u + w) <= 1\n        r = _BARY[n] = (u[k][:, None], w[k][:, None])\n    return r\n\ndef tri_batches(items, step, max_pts=1000000):\n    """items: (polygon points (k, 3) float64, tag). The points sampled over every fan triangle of every polygon, in batches of\n    triangles with the same sample count and tag: yields (points (m, 3), tag). Same points, far fewer numpy calls."""\n    groups = {}\n    for P, tag in items:\n        if len(P) < 3:\n            continue\n        a = P[0]\n        e1, e2, e3 = P[1:-1] - a, P[2:] - a, P[2:] - P[1:-1]\n        ns = (np.sqrt(np.maximum(np.maximum((e1 * e1).sum(1), (e2 * e2).sum(1)), (e3 * e3).sum(1))) / step).astype(int) + 2\n        for n in set(ns.tolist()):\n            sel = ns == n\n            g = groups.setdefault((n, tag), ([], [], []))\n            g[0].append(np.broadcast_to(a, (int(sel.sum()), 3))); g[1].append(e1[sel]); g[2].append(e2[sel])\n    for (n, tag), (A, E1, E2) in groups.items():\n        A, E1, E2 = np.concatenate(A), np.concatenate(E1), np.concatenate(E2)\n        uk, wk = _bary(n)\n        per = max(1, max_pts // len(uk))\n        for j in range(0, len(A), per):\n            q = A[j:j + per, None, :] + uk[None, :, :] * E1[j:j + per, None, :] + wk[None, :, :] * E2[j:j + per, None, :]\n            yield q.reshape(-1, 3), tag\n\ndef voxelise(polys, vs, extent=None):\n    pts_all = np.array([p for _, l in (extent if extent is not None else polys) for p in l], np.float64)\n    lo = pts_all.min(0) - 2 * vs; hi = pts_all.max(0) + 2 * vs\n    shape = tuple(int(x) for x in np.ceil((hi - lo) / vs))\n    global _VOX_CACHE\n    if _POLY_CACHE is not None and _VOX_CACHE is not None:\n        c_polys, c_vs, c_lo, c_shape, c_solid = _VOX_CACHE\n        if c_polys is polys and c_vs == vs and c_shape == shape and np.array_equal(c_lo, lo):\n            return c_solid.copy(), lo       # the same polygons on the same grid (the probe pass\'s, asked for again by the stationary lights)\n    solid = np.zeros(shape, np.uint8)   # 1 wall, 2 sky\n    voxelise_into(solid, lo, polys, vs)\n    if _POLY_CACHE is not None:\n        _VOX_CACHE = (polys, vs, lo.copy(), shape, solid.copy())\n    return solid, lo\n\ndef voxelise_into(solid, lo, polys, vs):\n    """rasterise more polygons into an existing voxelise() grid (each voxel keeps the highest kind: 1 wall, 2 sky)"""\n    top = np.array(solid.shape) - 1\n    items = ((np.array(loop, np.float64), 2 if (\'moondome\' in mat or \'toolsskybox\' in mat) else 1) for mat, loop in polys if not mat.startswith(TOOL_PASS))\n    for q, kind in tri_batches(items, vs * 0.4):\n        idx = np.clip(np.floor((q - lo) / vs).astype(int), 0, top)\n        cur = solid[idx[:, 0], idx[:, 1], idx[:, 2]]\n        solid[idx[:, 0], idx[:, 1], idx[:, 2]] = np.maximum(cur, kind)     # one kind per batch: duplicates write the same value\n\ndef label_boxes(lab):\n    """bounding slices of every label (scipy find_objects), for label_cells"""\n    from scipy import ndimage\n    return ndimage.find_objects(lab)\n\ndef label_cells(lab, r, boxes):\n    """np.argwhere(lab == r), searched only inside label r\'s bounding box (same cells, same order)"""\n    sl = boxes[r - 1] if 0 < r <= len(boxes) else None\n    if sl is None:\n        return np.zeros((0, lab.ndim), np.intp)\n    return np.argwhere(lab[sl] == r) + np.array([s.start for s in sl], np.intp)\n\ndef label_empty(solid, share=False):\n    """labels of the empty space (scipy ndimage.label of solid == 0) -> (labels, count). share=True (while share_polys(True)): the result\n    is kept for the next label_empty of an identical grid, which gets it instead of labelling again (the probe pass\'s grid, labelled\n    once more by the stationary lights). Neither caller writes into the labels."""\n    global _LAB_CACHE\n    if _LAB_CACHE is not None:\n        c_solid, c_lab, c_n = _LAB_CACHE\n        _LAB_CACHE = None                     # handed out once: not held through the passes after it\n        if c_solid.shape == solid.shape and np.array_equal(c_solid, solid):\n            return c_lab, c_n\n    from scipy import ndimage\n    lab, n = ndimage.label(solid == 0)\n    if share and _POLY_CACHE is not None:\n        # the grid to compare the next one with: voxelise()\'s own kept copy when it is this grid (no second copy held), else a copy\n        v = _VOX_CACHE[4] if _VOX_CACHE is not None else None\n        _LAB_CACHE = (v if v is not None and v.shape == solid.shape and np.array_equal(v, solid) else solid.copy(), lab, n)\n    return lab, n\n\ndef label_mask(lab, regions, n):\n    """np.isin(lab, regions) for labels 0..n, through a lookup table (same result, faster on a big grid)"""\n    tbl = np.zeros(int(n) + 1, bool)\n    r = [int(x) for x in regions if 0 <= int(x) <= n]\n    if r:\n        tbl[r] = True\n    return tbl[lab]\n\ndef run(m, c, vs=32.0):\n    lights = m.by_class(*LIGHT_CLASSES)\n    if not lights: return\n    polys = world_polys(m)\n    if not polys: return\n    solid, lo = voxelise(polys, vs)\n    lab, n = label_empty(solid)\n    shape = np.array(solid.shape)\n    exterior = set(np.unique(np.concatenate([lab[0].ravel(), lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(), lab[:, :, 0].ravel(), lab[:, :, -1].ravel()])))\n    from scipy import ndimage\n    sky = ndimage.binary_dilation(solid == 2)\n    sky_labels = set(np.unique(lab[sky & (lab > 0)]))\n    has_env = bool(m.by_class(\'light_environment\'))\n    def vox(p): return tuple(np.clip(np.floor((np.array(p) - lo) / vs).astype(int), 0, shape - 1))\n    def region_of(p):\n        i = vox(p)\n        if lab[i]: return lab[i]\n        # light sits in a wall voxel: nearest empty voxel within 2 cells\n        best = None\n        for d in [(dx, dy, dz) for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2) for dz in (-2, -1, 0, 1, 2)]:\n            j = tuple(np.clip(np.array(i) + d, 0, shape - 1))\n            if lab[j] and (best is None or sum(x * x for x in d) < best[0]): best = (sum(x * x for x in d), lab[j])\n        return best[1] if best else 0\n    by_region = collections.defaultdict(list)\n    for e in lights:\n        by_region[region_of(m.origin(e))].append(e)\n    # region voxel centres (subsampled) for coverage / overlap checks\n    sizes = np.bincount(lab.ravel(), minlength=n + 1)          # voxels per label (was ndimage.sum of a ones grid: same counts)\n    boxes = label_boxes(lab)\n    centres = {}\n    for r in by_region:\n        if r == 0 or r in exterior: continue\n        idx = label_cells(lab, r, boxes)\n        if len(idx) > 4000: idx = idx[np.random.RandomState(r).choice(len(idx), 4000, replace=False)]\n        centres[r] = lo + (idx + 0.5) * vs\n    chosen = []            # (entity, pos, range)\n    all_samples = np.concatenate(list(centres.values())) if centres else np.zeros((0, 3))\n    overlap = np.zeros(len(all_samples), np.int32)\n    offs = {}; k = 0\n    for r, pts in centres.items(): offs[r] = (k, k + len(pts)); k += len(pts)\n    already = [e for e in lights if m.P(e, \'directlight\') in (\'2\', \'3\')]\n    for e in already:\n        p = np.array(m.origin(e)); rg = float(m.P(e, \'range\', \'512\') or 512)\n        overlap += (np.linalg.norm(all_samples - p, axis=1) < rg)\n    # rooms players can reach (spawns / teleport targets) with no light at all get a new stationary light first\n    play = collections.Counter(region_of(m.origin(e)) for e in m.by_class(\'info_player_terrorist\', \'info_player_counterterrorist\', \'info_teleport_destination\'))\n    unlit = [r for r in play if r and r not in exterior and r not in by_region and sizes[r] >= 8]\n    tmpl = next(iter(m.by_class(\'light_omni2\')), None)\n    added = 0\n    for r in unlit:\n        idx = label_cells(lab, r, boxes)\n        want = np.array([idx[:, 0].mean(), idx[:, 1].mean(), idx[:, 2].max() - 1])\n        v = idx[np.argmin(((idx - want) ** 2).sum(1))]\n        p = lo + (v + 0.5) * vs\n        rg = float(np.linalg.norm((idx - v) * vs, axis=1).max()) + 64\n        while rg > 128 and (overlap[np.linalg.norm(all_samples - p, axis=1) < rg] >= MAX_OVERLAP).any(): rg *= 0.85\n        props = {a[0].decode(): a[2].decode() for a in m.props(tmpl)[\'attrs\'] if a[0] not in (b\'classname\', b\'targetname\')} if tmpl else {}\n        props.update({\'directlight\': \'3\', \'range\': \'%.0f\' % rg, \'enabled\': \'1\', \'color\': \'255 255 255\'})\n        m.new_entity(\'light_omni2\', p, props); added += 1\n        overlap += (np.linalg.norm(all_samples - p, axis=1) < rg)\n    if added: c.log.append(\'added %d stationary light_omni2 to sealed rooms with spawns / teleport destinations that had no light at all\' % added)\n    report = {}; skipped_sky = 0\n    MIN_VOX = 64                                          # smaller pockets (lamp housings, vents) don\'t count as rooms\n    regions = [r for r in by_region if r and r not in exterior and r in centres and sizes[r] >= MIN_VOX]\n    if has_env: skipped_sky = sum(1 for r in regions if r in sky_labels); regions = [r for r in regions if r not in sky_labels]\n    regions = [r for r in regions if not any(e in already for e in by_region[r])]\n    covered = {r: np.zeros(len(centres[r]), bool) for r in regions}\n    def fit(p, rg):\n        while rg >= 128:\n            if not (overlap[np.linalg.norm(all_samples - p, axis=1) < rg] >= MAX_OVERLAP).any(): return rg\n            rg *= 0.85\n        return None\n    def take(r, e, p, rg):\n        nonlocal overlap\n        chosen.append((e, p, rg)); overlap += (np.linalg.norm(all_samples - p, axis=1) < rg)\n        covered[r] |= np.linalg.norm(centres[r] - p, axis=1) < rg\n    # pass 1: every room gets one light, smallest rooms first so the big ones can\'t crowd them out\n    for r in sorted(regions, key=lambda r: sizes[r]):\n        pts = centres[r]; best = None\n        for e in by_region[r]:\n            p = np.array(m.origin(e)); rg0 = float(m.P(e, \'range\', \'512\') or 512)\n            d = np.linalg.norm(pts - p, axis=1)\n            rg = fit(p, max(min(rg0, float(np.percentile(d, 95)) + 64), 192.0))\n            if rg is None: continue\n            gain = int((d < rg).sum())\n            if best is None or gain > best[0]: best = (gain, e, p, rg)\n        if best: take(r, best[1], best[2], best[3])\n        report[r] = 1 if best else 0\n    # pass 2: top up rooms that are still mostly uncovered\n    for r in sorted(regions, key=lambda r: covered[r].mean()):\n        pts = centres[r]\n        while report[r] and report[r] < 6 and covered[r].mean() < 0.85:\n            best = None\n            for e in by_region[r]:\n                if any(e is x[0] for x in chosen): continue\n                p = np.array(m.origin(e)); rg0 = float(m.P(e, \'range\', \'512\') or 512)\n                d = np.linalg.norm(pts - p, axis=1); left = d[~covered[r]]\n                if not len(left): continue\n                rg = fit(p, max(min(rg0, float(np.percentile(left, 90)) + 64), 192.0))\n                if rg is None: continue\n                gain = int(((d < rg) & ~covered[r]).sum())\n                if best is None or gain > best[0]: best = (gain, e, p, rg)\n            if best is None or best[0] < 0.08 * len(pts): break\n            take(r, best[1], best[2], best[3]); report[r] += 1\n    report = [(r, len(by_region[r]), report[r], round(float(covered[r].mean()), 2)) for r in regions]\n    for e, p, rg in chosen:\n        m.setp(e, \'directlight\', \'3\')\n        old = float(m.P(e, \'range\', \'0\') or 0)\n        if rg < old - 1: m.setp(e, \'range\', \'%.0f\' % rg)\n    none = [x for x in report if x[2] == 0]\n    if none: c.todo.append(\'%d compartments could not get a stationary light without going over %d overlapping - check them\' % (len(none), MAX_OVERLAP))\n    c.log.append(\'stationary lights: %d of %d lights switched Static -> Stationary (directlight 3) across %d sealed compartments, ranges trimmed so no spot is inside more than %d%s\'\n                 % (len(chosen), len(lights), len(report), MAX_OVERLAP, \'; %d compartments open to sky left to light_environment\' % skipped_sky if skipped_sky else \'\'))\n    weak = [x for x in report if x[3] < 0.6]\n    if weak: c.todo.append(\'%d compartments only partly covered by stationary light (overlap cap) - check weapons are lit there\' % len(weak))\n    return report\n'
-_BUNDLED_VMAP_MODULES['visfit'] = '"""Vis compile time: hint boxes fitted to the play space, and sky shells out of vis where nothing needs them.\n\nThe CS2 vis compile (VIS3) spends most of its time clustering, sampling line of sight and merging clusters down to the 4,096 cap.\nHow many clusters it starts with depends on the visibility_hint that governs each part of the map (where hints overlap, the\nhighest resolution wins). So hints should only be fine where players can actually stand.\n\n1. Playable air: empty space at VS-unit voxels (world meshes that block players, incl. clips, detail and sky shells) connected\n   to a spawn or teleport destination, plus sealed compartments that hold gameplay entities (buttons, doors, triggers, trains,\n   weapons). The open void around the map never counts.\n2. Walkable band: playable air up to BAND units above something to stand on (world or entity meshes). Air inside a big active\n   trigger_hurt / trigger_teleport (HAZ_MIN) is not playable: players never stay there (deep kill water, death pits).\n3. Hints, on a 256-unit grid so they line up with the Lowest regions, Low and Lower never overlapping:\n     Low    (hintType 3, 64-unit grid)                         cells holding walkable band\n     Lower  (hintType 8, 64-unit grid, fewer initial clusters)  other playable air next to geometry (high ceilings, shafts)\n     Lowest (hintType 9, 256-unit grid)                         one box over the whole map: void, sealed-off rooms, open sky\n   Open sky far above an outdoor area gets no box of its own, so it falls to Lowest. all_lower=True makes the Low cells Lower too\n   (for maps whose vis merge stalls, e.g. mg_egypt_course). Boxes are merged while at least 75% (then 60%, 50%) of a box is its\n   own cells, aiming for at most 100 boxes.\n4. Sky shells (meshes whose faces are all sky, moondome / toolsskybox, apart from toolsnodraw faces vis ignores) get Exclude\n   from Vis. sky_shells=\'sealed\' (default): only shells not needed to close playable air, tested on vis-relevant geometry\n   only; a shell that closes playable air is put back in vis. In mg_divine the three rooms whose only shell was excluded\n   were the three where weapons could not be picked up by walking over them (the rooms whose shell stayed in vis were\n   fine). sky_shells=\'all\': every one (a sky shell never hides anything that exists, so it only adds vis surface, and vis\n   time follows vis surface: piratewars 108k regions with its sea\'s shell in vis, 46k without).\n5. Optional extra_visex_box (world box): every world mesh entirely inside it is excluded from vis too (an unreachable\n   ex-3D-skybox, for example).\nExisting visibility_hint entities are replaced.\n"""\nimport collections\nimport numpy as np\nfrom scipy import ndimage\nimport dmx\nfrom lighting import mesh_polys, tri_batches, label_mask\n\nPLAY = (\'info_player_counterterrorist\', \'info_player_terrorist\', \'info_player_start\', \'info_teleport_destination\')\nACTIVE = (\'func_button\', \'func_rot_button\', \'func_door\', \'func_door_rotating\', \'func_movelinear\', \'trigger_multiple\', \'trigger_once\',\n          \'trigger_teleport\', \'game_player_equip\', \'point_teleport\', \'func_tracktrain\', \'func_rotating\', \'func_physbox\')\nPHYS_PASS = (\'materials/tools/toolstrigger\', \'materials/tools/toolshint\', \'materials/tools/toolsskip\', \'materials/tools/toolsfog\',\n             \'materials/tools/toolslight\', \'materials/tools/toolsblocklight\', \'materials/tools/toolsblock_los\', \'materials/tools/toolsbuyzone\',\n             \'materials/tools/toolsbombsite\', \'materials/tools/toolsareaportal\', \'materials/tools/toolsoccluder\', \'materials/tools/toolsvisblocker\')\nCELL = 256.0\nBAND = 160.0\nAUTO_LOW_CELLS = 2000   # all_lower=\'auto\': more 256-unit cells of walkable band than this -> all Lower (piratewars 732 builds fine; mg_hellz 2861 stalled in Merge vis clusters)\nHAZ_MIN = 0.5e9   # trigger volumes at least this big (cubic units) that hurt or teleport count as not playable (deep kill water, death pits)\nCODE = {\'Low\': \'3\', \'Lower\': \'8\', \'Lowest\': \'9\'}\n\ndef is_sky(x):\n    return \'moondome\' in x or x.startswith(\'materials/tools/toolsskybox\')   # toolsskybox, toolsskybox_occluder (SKY_OCCLUDER)\n\ndef is_shell(mats):\n    # sky shells: every face sky (moondome / toolsskybox), or sky plus faces vis ignores anyway (toolsnodraw), e.g. a sky wall rebuilt as a box\n    return bool(mats) and any(is_sky(x) for x in mats) and all(is_sky(x) or x == \'materials/tools/toolsnodraw.vmat\' for x in mats)\n\ndef vis_relevant(mat):\n    if \'moondome\' in mat: return True\n    if mat.startswith(\'materials/tools/\'):\n        return mat.startswith((\'materials/tools/toolsskybox\', \'materials/tools/toolssolidblocklight\', \'materials/tools/toolsvisblocker\'))\n    return True\n\ndef meshes(m):\n    par = {n: p for n, p in m.walk()}\n    def in_ent(n):\n        p = par.get(n)\n        while p is not None:\n            if m.type(p) == b\'CMapEntity\': return p\n            p = par.get(p)\n        return None\n    out = []\n    for n, _ in m.walk():\n        if m.type(n) != b\'CMapMesh\': continue\n        pl = mesh_polys(m, n); mats = {x for x, _ in pl}\n        a = dmx.geta(m.E[n], b\'visexclude\')\n        out.append(dict(n=n, ent=in_ent(n), polys=pl, mats=mats, shell=is_shell(mats), visex=bool(a and a[2])))\n    return out\n\ndef raster(polys, lo, shape, vs, grid):\n    def items():\n        for L in polys:\n            L = np.asarray(L, np.float64)\n            if (np.floor((L.max(0) - lo) / vs) < 0).any() or (np.floor((L.min(0) - lo) / vs) >= shape).any(): continue\n            yield L, 0\n    for q, _ in tri_batches(items(), vs * 0.4):\n        idx = np.floor((q - lo) / vs).astype(int)\n        idx = idx[((idx >= 0) & (idx < shape)).all(1)]\n        grid[idx[:, 0], idx[:, 1], idx[:, 2]] = True\n\ndef _border(lab):\n    return set(np.unique(np.concatenate([lab[0].ravel(), lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(),\n                                         lab[:, :, 0].ravel(), lab[:, :, -1].ravel()]))) - {0}\n\ndef boxes_from_cells(cells):\n    left = set(cells); out = []\n    while left:\n        i, j, k = min(left)\n        x1 = i\n        while (x1 + 1, j, k) in left: x1 += 1\n        y1 = j\n        while all((x, y1 + 1, k) in left for x in range(i, x1 + 1)): y1 += 1\n        z1 = k\n        while all((x, y, z1 + 1) in left for x in range(i, x1 + 1) for y in range(j, y1 + 1)): z1 += 1\n        for x in range(i, x1 + 1):\n            for y in range(j, y1 + 1):\n                for z in range(k, z1 + 1): left.discard((x, y, z))\n        out.append(((i, j, k), (x1 + 1, y1 + 1, z1 + 1)))\n    return out\n\ndef merge_boxes(boxes, own, other, fill=0.75):\n    """join boxes whose union is mostly own cells and holds none of the other hint type\'s cells (boxes stay disjoint)"""\n    boxes = [(tuple(a), tuple(b)) for a, b in boxes]\n    if len(boxes) < 2: return boxes\n    allc = np.array(list(own | other))\n    o = allc.min(0); sz = allc.max(0) - o + 1\n    def cum(cs):\n        g = np.zeros(sz + 1, np.int32)\n        for c in cs: g[tuple(np.array(c) - o + 1)] = 1\n        return g.cumsum(0).cumsum(1).cumsum(2)\n    O, T = cum(own), cum(other)\n    def cnt(S, a, b):        # a, b: (k, 3) arrays of box corners -> cell counts of all k boxes\n        a = np.asarray(a) - o; b = np.asarray(b) - o\n        x0, y0, z0 = a[:, 0], a[:, 1], a[:, 2]; x1, y1, z1 = b[:, 0], b[:, 1], b[:, 2]\n        return (S[x1, y1, z1] - S[x0, y1, z1] - S[x1, y0, z1] - S[x1, y1, z0] + S[x0, y0, z1] + S[x0, y1, z0] + S[x1, y0, z0] - S[x0, y0, z0]).astype(np.int64)\n    while len(boxes) > 1:\n        A = np.array([bx[0] for bx in boxes]); B = np.array([bx[1] for bx in boxes])\n        best = None\n        for i in range(len(boxes)):\n            ua = np.minimum(A[i], A[i + 1:]); ub = np.maximum(B[i], B[i + 1:])\n            vols = np.prod(ub - ua, axis=1)          # every candidate\'s volume in one call\n            if not len(vols): continue\n            ns, ts = cnt(O, ua, ub), cnt(T, ua, ub)   # every candidate\'s cell counts in one call\n            for a, b, v, n, tn in zip(ua, ub, vols, ns, ts):\n                v = int(v)\n                if v > 4096: continue\n                n = int(n)\n                if n / v < fill or (best and n / v <= best[0]) or tn: continue\n                ins = np.all((A >= a) & (B <= b), 1); ovl = np.all((A < b) & (B > a), 1)\n                if (ovl & ~ins).any(): continue\n                best = (n / v, tuple(a), tuple(b), ins)\n        if not best: break\n        _, a, b, ins = best\n        boxes = [bx for k, bx in enumerate(boxes) if not ins[k]] + [(a, b)]\n    return boxes\n\ndef plan(m, all_lower=False, extra_visex_box=None, vs=None, margin=256.0, sky_shells=\'sealed\'):\n    ms = meshes(m)\n    world = [x for x in ms if x[\'ent\'] is None]\n    allp = np.array([p for x in world for _, l in x[\'polys\'] for p in l])\n    lo = allp.min(0) - margin; hi = allp.max(0) + margin\n    if vs is None:     # keep the grids within the cloud workspace\'s memory\n        vs = next((v for v in (16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0) if np.prod(np.ceil((hi - lo) / v)) < 1.2e8), 128.0)   # mg_divine is 31k x 32k x 15k units: 48 was not enough\n    shape = np.array([int(v) for v in np.ceil((hi - lo) / vs)])\n    phys = np.zeros(shape, bool); visg = np.zeros(shape, bool); ent = np.zeros(shape, bool); sh = np.zeros(shape, np.int32)\n    raster([l for x in world for mt, l in x[\'polys\'] if not mt.startswith(PHYS_PASS)], lo, shape, vs, phys)\n    raster([l for x in world if not x[\'visex\'] and not x[\'shell\'] for mt, l in x[\'polys\'] if vis_relevant(mt)], lo, shape, vs, visg)\n    raster([l for x in ms if x[\'ent\'] is not None for mt, l in x[\'polys\'] if not mt.startswith(PHYS_PASS)], lo, shape, vs, ent)\n    shells = [x for x in world if x[\'shell\']]\n    for si, x in enumerate(shells, 1):\n        g = np.zeros(shape, bool); raster([l for _, l in x[\'polys\']], lo, shape, vs, g); sh[g] = si\n    lab, n_lab = ndimage.label(~(phys | (sh > 0)))\n    def comp_at(p, r=3):\n        i = np.floor((np.array(p, float) - lo) / vs).astype(int)\n        for rr in range(r + 1):\n            v = lab[tuple(slice(max(0, i[k] - rr), i[k] + rr + 1) for k in range(3))]; v = v[v > 0]\n            if v.size: return int(np.bincount(v).argmax())\n        return 0\n    seeds = {comp_at(np.array(m.origin(e), float) + [0, 0, 36]) for e in m.by_class(*PLAY)} - {0}\n    act = {comp_at(m.origin(e), 2) for e in m.entities() if m.cls(e) in ACTIVE or m.cls(e).startswith(\'weapon_\')} - {0}\n    border = _border(lab)\n    comps = (seeds | act) - border\n    P = label_mask(lab, comps, n_lab)\n    del lab\n    # air filled by a big active trigger_hurt (damage > 0) / trigger_teleport: players never stay there (piratewars\' deep water hurts\n    # 10/s from just under the surface to the sea floor), so no fine hint over it; it falls to Lowest\n    haz = np.zeros(shape, bool); hazv = 0.0\n    for e in m.by_class(\'trigger_hurt\', \'trigger_teleport\'):\n        if (m.P(e, \'StartDisabled\', \'0\') or \'0\').strip() == \'1\': continue\n        if m.cls(e) == \'trigger_hurt\':\n            try:\n                if float(m.P(e, \'damage\', \'0\') or 0) <= 0: continue\n            except ValueError:\n                continue\n        bb = m.bounds(e)\n        if not bb: continue\n        vol = float(np.prod(np.array(bb[1]) - np.array(bb[0])))\n        if vol < HAZ_MIN: continue\n        a = np.clip(np.floor((np.array(bb[0]) - lo) / vs).astype(int), 0, shape); b = np.clip(np.ceil((np.array(bb[1]) - lo) / vs).astype(int), 0, shape)\n        haz[a[0]:b[0], a[1]:b[1], a[2]:b[2]] = True\n    hazv = float((P & haz).sum()) * vs ** 3 / 1e9\n    P &= ~haz\n    del haz\n    solid = phys | (sh > 0) | ent\n    band = np.zeros(shape, bool)\n    for k in range(1, int(BAND / vs) + 1):\n        band[:, :, k:] |= solid[:, :, :-k]\n    band &= P\n    del solid\n    def cells_of(mask):\n        idx = np.argwhere(mask)\n        cells = np.floor((lo + (idx + 0.5) * vs) / CELL).astype(int)\n        if not len(cells): return set()\n        mn = cells.min(0)                        # each cell once: marked in a grid of cells (np.unique(axis=0) sorted every voxel\'s triple)\n        occ = np.zeros(tuple(cells.max(0) - mn + 1), bool)\n        occ[cells[:, 0] - mn[0], cells[:, 1] - mn[1], cells[:, 2] - mn[2]] = True\n        return set(map(tuple, (np.argwhere(occ) + mn).tolist()))\n    pc, bc = cells_of(P), cells_of(band)\n    geo = cells_of((phys & (sh == 0)) | visg | ent)\n    low = set(bc); lower = (pc - low) & geo\n    auto = None\n    if all_lower == \'auto\':          # big maps: the Low cells alone give VIS3 more clusters than its merge step gets through\n        auto = len(low); all_lower = auto > AUTO_LOW_CELLS\n    if all_lower: lower |= low; low = set()\n    for fill in (0.75, 0.6, 0.5):\n        hints = [(\'Low\', a, b) for a, b in merge_boxes(boxes_from_cells(low), low, lower, fill)] + \\\n                [(\'Lower\', a, b) for a, b in merge_boxes(boxes_from_cells(lower), lower, low, fill)]\n        if len(hints) <= 100: break\n    hints = [(t, np.array(a) * CELL, np.array(b) * CELL) for t, a, b in hints]\n    hints.append((\'Lowest\', np.floor(allp.min(0) / 256) * 256 - 256, np.ceil(allp.max(0) / 256) * 256 + 256))\n    # sky shells: keep the ones bordering playable air that is open once all sky shells are gone\n    vl, _ = ndimage.label(~visg)\n    leaky = P & np.isin(vl, list(_border(vl)))\n    del vl\n    near_leak = ndimage.binary_dilation(leaky, iterations=2)\n    keep_ids = set(np.unique(sh[near_leak & (sh > 0)])) - {0} if sky_shells == \'sealed\' else set()\n    exclude = [x for si, x in enumerate(shells, 1) if si not in keep_ids and not x[\'visex\']]\n    include = [x for si, x in enumerate(shells, 1) if si in keep_ids and x[\'visex\']]\n    extra = []\n    if extra_visex_box is not None:\n        a, b = np.array(extra_visex_box[0], float), np.array(extra_visex_box[1], float)\n        for x in world:\n            if x[\'visex\'] or x[\'shell\']: continue\n            bb = m.bounds(x[\'n\'])\n            if bb and (np.array(bb[0]) >= a).all() and (np.array(bb[1]) <= b).all(): extra.append(x)\n    stats = dict(vs=vs, hazard=hazv, play=P.sum() * vs ** 3 / 1e9, band=band.sum() * vs ** 3 / 1e9, shells=len(shells), kept=len(keep_ids),\n                 hints=dict(collections.Counter(h[0] for h in hints)))\n    return dict(hints=hints, exclude=exclude, include=include, extra=extra, stats=stats, auto=auto, all_lower=bool(all_lower))\n\ndef apply(m, pl):\n    for e in m.by_class(\'visibility_hint\'): m.remove_node(e)\n    for t, mn, mx in pl[\'hints\']:\n        o = (mn + mx) / 2\n        m.new_entity(\'visibility_hint\', o, {\'box_mins\': \' \'.join(\'%g\' % v for v in mn - o), \'box_maxs\': \' \'.join(\'%g\' % v for v in mx - o),\n                                            \'hintType\': CODE[t]})\n    for x in pl[\'exclude\'] + pl[\'extra\']:\n        a = dmx.geta(m.E[x[\'n\']], b\'visexclude\')\n        if a: a[2] = True\n        else: dmx.set_(m.E[x[\'n\']], b\'visexclude\', dmx.T_BOOL, True)\n    for x in pl.get(\'include\', []):\n        a = dmx.geta(m.E[x[\'n\']], b\'visexclude\')\n        if a: a[2] = False\n\ndef run(m, c, all_lower=False, extra_visex_box=None, sky_shells=\'sealed\'):\n    old = collections.Counter({\'3\': \'Low\', \'8\': \'Lower\', \'9\': \'Lowest\', \'2\': \'Medium\', \'0\': \'High\', \'1\': \'Normal\', \'10\': \'Reduced\'}\n                              .get(m.P(e, \'hintType\', \'\'), \'?\') for e in m.by_class(\'visibility_hint\'))\n    pl = plan(m, all_lower, extra_visex_box, sky_shells=sky_shells)\n    apply(m, pl)\n    s = pl[\'stats\']; h = s[\'hints\']\n    c.log.append(\'visfit (%g-unit voxels): %.1f billion cubic units of playable air, %.1f of it walkable band (%.1f inside big hurt / teleport triggers left out); hints %d Low, %d Lower, %d Lowest%s\'\n                 % (s[\'vs\'], s[\'play\'], s[\'band\'], s[\'hazard\'], h.get(\'Low\', 0), h.get(\'Lower\', 0), h.get(\'Lowest\', 0),\n                    (\' (replacing \' + \', \'.join(\'%d %s\' % (v, k) for k, v in old.items()) + \')\') if old else \'\'))\n    if pl.get(\'auto\') is not None:\n        c.log.append(\'visfit: %d cells of walkable band (256 units) -> %s (all_lower auto, limit %d)\'\n                     % (pl[\'auto\'], \'all Lower: a vis compile this big stalls in Merge vis clusters with Low\' if pl[\'all_lower\'] else \'Low kept\', AUTO_LOW_CELLS))\n    if s[\'shells\']:\n        c.log.append(\'visfit: %d of %d sky shell meshes set to Exclude from Vis%s\'\n                     % (len(pl[\'exclude\']), s[\'shells\'], (\', %d kept in vis because they close playable air (%d of them put back)\' % (s[\'kept\'], len(pl[\'include\']))) if sky_shells == \'sealed\'\n                        else (\' (the others already were)\' if len(pl[\'exclude\']) < s[\'shells\'] else \'\')))\n    if pl[\'extra\']: c.log.append(\'visfit: %d meshes inside %s set to Exclude from Vis\' % (len(pl[\'extra\']), extra_visex_box))\n    c.todo.append(\'vis: if anything pops in or out of view where players stand, change the nearest Lower hint to Low (or Low to Medium)\')\n    return pl\n'
-_BUNDLED_VMAP_MODULES['probes'] = '"""Light probe pass: env_combined_light_probe_volume fitted to each playable compartment.\n\nPlayers, weapons and props get their indirect light from light probe volumes; without them they render dark.\nUnlike daylight.py (one slab per 2048 units along the map\'s longest axis), this fits volumes to the actual\nempty space of each compartment a player can reach, split into tiles of at most TILE units so no single\nvolume covers a huge empty bounding box.\n\nPlayable compartments: empty-space regions (world geometry voxelised and flood-filled, as in lighting.py)\nholding a spawn or teleport destination. The open void outside the map never counts.\nExisting probe volumes are left alone unless replace=True.\n"""\nimport numpy as np\nfrom lighting import world_polys, mesh_polys, voxelise, voxelise_into, label_empty, label_boxes, label_cells, label_mask\n\nSEEDS = (\'info_player_counterterrorist\', \'info_player_terrorist\', \'info_player_start\', \'info_teleport_destination\')\nPROBE_CLASSES = (\'env_combined_light_probe_volume\', \'env_light_probe_volume\')\nTILE = 2048.0      # max volume edge length\nFOREIGN_MAX = 0.05      # most of another compartment\'s voxels a volume\'s box may hold, against its own\nMIN_SPLIT = 256.0       # boxes this small across are not cut further\nPAD = 48.0         # extra space around the compartment so probes cover the walls\nMIN_VOX = 8        # ignore tiny pockets\n\nPROPS = dict(StartDisabled=0, cubemaptexture=\'\', bakenearz=\'2.0\', bakefarz=\'4096.0\', lightgroup=\'\', moveable=0,\n             lightprobetexture=\'\', voxel_size=\'48.0\', flood_fill=1, voxelize=1, light_probe_volume_from_cubemap=0,\n             storage=-1, indoor_outdoor_level=0, edge_fade_dists=\'0 32 0\', clientSideEntity=1)\n\n\ndef run(m, c, vs=32.0, replace=False, wall_classes=(), water_merge=0.0, share_labels=False):\n    """wall_classes: brush entities (e.g. func_breakable) that count as walls: compartments are split at them (a room reached only\n    through one still gets its volume) and a volume side that meets one stops at its face instead of padding into it.\n    water_merge: the TILE layer holding a func_water\'s surface is not split sideways (one volume across it) while it is at most this\n    wide. Each volume bakes its own cubemap and probes, and water shows every tile edge as a step in its reflection and fog\n    lighting (piratewars: a 3 x 3 grid of 2048-unit squares on the sea). 0 = off.\n    share_labels: the stationary light pass runs next on the same grid: its labels are kept for it (only with no wall entities, when\n    they are the labels of exactly that grid; with walls they would be held while the walls are labelled in, for nothing)."""\n    existing = m.by_class(*PROBE_CLASSES)\n    if existing and not replace:\n        c.log.append(\'probes: map already has %d light probe volumes - left alone (run the probes_replace pass to refit them)\' % len(existing))\n        return\n    polys = world_polys(m)\n    if not polys:\n        c.todo.append(\'probes: no world geometry found - no probe volumes added\')\n        return\n    walls = [e for e in m.entities() if m.cls(e) in wall_classes]\n    wpolys = [p for e in walls for ch in m.children(e) if m.type(ch) == b\'CMapMesh\' for p in mesh_polys(m, ch)]\n    wboxes = [b for b in (m.bounds(e) for e in walls) if b]\n    solid, lo = voxelise(polys, vs, extent=polys + wpolys)   # same grid as below, walls left out\n    with_walls = solid.copy() if wpolys else None\n    lab, n_lab = label_empty(solid, share=share_labels and not wpolys)\n    shape = np.array(lab.shape)\n\n    def border_of(lab):\n        return set(np.unique(np.concatenate([lab[0].ravel(), lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(),\n                                             lab[:, :, 0].ravel(), lab[:, :, -1].ravel()]))) - {0}\n    border = border_of(lab)\n\n    def region_at(p, r=2):\n        i = np.clip(np.floor((np.asarray(p, float) - lo) / vs).astype(int), 0, shape - 1)\n        for rr in range(r + 1):\n            v = lab[tuple(slice(max(0, i[k] - rr), i[k] + rr + 1) for k in range(3))]\n            v = v[v > 0]\n            if v.size: return int(np.bincount(v).argmax())\n        return 0\n\n    regions, leaked = set(), 0\n    for e in m.by_class(*SEEDS):\n        r = region_at(np.array(m.origin(e), float) + [0, 0, 36])\n        if r in border: leaked += 1\n        elif r: regions.add(r)\n    if leaked:\n        c.todo.append(\'probes: %d spawns / teleport destinations sit in space connected to the outside of the map (a leak?) - no probes there\' % leaked)\n    if not regions:\n        c.todo.append(\'probes: no sealed playable compartments found - no probe volumes added\')\n        return\n    if wpolys:                                       # split the playable space again with the walls in\n        playable = label_mask(lab, regions, n_lab)\n        del lab\n        voxelise_into(with_walls, lo, wpolys, vs)        # the same grid with the walls added (was a second full voxelise)\n        solid = with_walls\n        lab, _ = label_empty(solid)\n        border = border_of(lab)\n        regions = set(int(x) for x in np.unique(lab[playable & (lab > 0)])) - border\n        del playable\n\n    for e in existing: m.remove_node(e)\n    n_vol = n_snap = n_merged = n_inside = n_split = 0\n    reg_arr = np.array(sorted(regions))\n    made = []\n    waters = [tuple(np.array(x, float) for x in b) for b in (m.bounds(e) for e in m.by_class(\'func_water\')) if b]\n    boxes = label_boxes(lab)\n    for r in sorted(regions):\n        idx = label_cells(lab, r, boxes)\n        if len(idx) < MIN_VOX: continue\n        P = lo + (idx + 0.5) * vs\n        tile = np.floor((P - P.min(0)) / TILE).astype(int)\n        if water_merge > 0 and waters:\n            span = P.max(0) - P.min(0)\n            layers = set()\n            for wb0, wb1 in waters:\n                if (wb1[:2] < P.min(0)[:2]).any() or (wb0[:2] > P.max(0)[:2]).any():\n                    continue\n                if P.min(0)[2] <= wb1[2] <= P.max(0)[2]:\n                    layers.add(int(np.floor((wb1[2] - P.min(0)[2]) / TILE)))\n            if layers and max(span[0], span[1]) <= water_merge:\n                lay = np.isin(tile[:, 2], list(layers))\n                tile[lay, 0] = 0\n                tile[lay, 1] = 0\n                n_merged += len(layers)\n        # the bounds of each tile\'s voxels, tiles in np.unique(tile, axis=0)\'s order: the voxels sorted by tile once (it was that np.unique,\n        # then a scan of the whole region for every tile)\n        tdim = tile.max(0) + 1\n        tkey = (tile[:, 0] * tdim[1] + tile[:, 1]) * tdim[2] + tile[:, 2]\n        tord = np.argsort(tkey, kind=\'stable\')\n        tkey = tkey[tord]\n        tstart = np.flatnonzero(np.concatenate(([True], tkey[1:] != tkey[:-1])))\n        Ps = P[tord]\n        tends = list(tstart[1:]) + [len(Ps)]\n        del tord, tkey\n        # a tile\'s box can reach into another compartment (another level beside or under it, round a corner): that space would take\n        # this volume\'s light and cubemap. A box holding more than FOREIGN_MAX of another compartment\'s voxels (against its own) is cut in\n        # two across its longest side at its voxels\' median, again until it doesn\'t or is MIN_SPLIT across (mg_hellz: the layer kept whole\n        # for its water spread 4576 units over two other levels)\n        pieces, stack = [], [Ps[s0:s1] for s0, s1 in zip(tstart, tends)]\n        while stack:\n            Q = stack.pop()\n            a0 = np.clip(np.floor((Q.min(0) - vs / 2 - PAD - lo) / vs).astype(int), 0, None)\n            a1 = np.minimum(np.ceil((Q.max(0) + vs / 2 + PAD - lo) / vs).astype(int), lab.shape)\n            sub = lab[a0[0]:a1[0], a0[1]:a1[1], a0[2]:a1[2]]\n            foreign = int((np.isin(sub, reg_arr) & (sub != r)).sum())\n            ext = Q.max(0) - Q.min(0)\n            k = int(np.argmax(ext))\n            if foreign > FOREIGN_MAX * len(Q) and ext[k] >= MIN_SPLIT:\n                cut = np.median(Q[:, k])\n                lo_ = Q[:, k] <= cut\n                if lo_.all() or not lo_.any():\n                    lo_ = Q[:, k] < cut\n                if lo_.any() and not lo_.all():\n                    stack += [Q[lo_], Q[~lo_]]\n                    n_split += 1\n                    continue\n            pieces.append((Q.min(0), Q.max(0)))\n        del Ps\n        for tmin_, tmax_ in pieces:\n            vmn, vmx = tmin_ - vs / 2, tmax_ + vs / 2\n            # a pocket inside a wall entity\'s own bounds (between the nested rings of mg_mario_party\'s breakable island, inside a\n            # breakable crate): only reachable once it breaks, when the volume around it covers it. A volume of its own there bakes its\n            # own dark cubemap, and on a water surface every such volume\'s edge shows in the reflection\n            if any((vmn >= np.asarray(b0, float) - 1).all() and (vmx <= np.asarray(b1, float) + 1).all() for b0, b1 in wboxes):\n                n_inside += 1\n                continue\n            mn, mx = vmn - PAD, vmx + PAD\n            for k in range(3):                       # a side meeting a wall entity stops at the wall\'s face\n                o1, o2 = [a for a in range(3) if a != k]\n                for b0, b1 in wboxes:\n                    ov = (max(0.0, min(mx[o1], b1[o1]) - max(mn[o1], b0[o1])) * max(0.0, min(mx[o2], b1[o2]) - max(mn[o2], b0[o2])))\n                    if ov <= 0: continue\n                    if vmx[k] - vs <= b0[k] < mx[k]:\n                        mx[k] = max(b0[k], vmx[k] - vs); n_snap += 1\n                    if mn[k] < b1[k] <= vmn[k] + vs:\n                        mn[k] = min(b1[k], vmn[k] + vs); n_snap += 1\n            o = (mn + mx) / 2\n            props = dict(PROPS, box_mins=\'%f %f %f\' % tuple(mn - o), box_maxs=\'%f %f %f\' % tuple(mx - o))\n            m.new_entity(\'env_combined_light_probe_volume\', o, props)\n            made.append((mn.copy(), mx.copy()))\n            n_vol += 1\n    # a water surface still crossed by more than one volume (several tiles, or a tile and a room\'s volume) shows each volume\'s edge as a\n    # step in its reflection and fog lighting: it gets a thin volume of its own around the surface, at a higher priority, so the whole\n    # surface takes its lighting and cubemap from one volume\n    n_wv = 0\n    if water_merge > 0:\n        for wb0, wb1 in waters:\n            top = wb1[2]\n            cross = [(a, b) for a, b in made if a[2] <= top <= b[2] and a[0] < wb1[0] and wb0[0] < b[0] and a[1] < wb1[1] and wb0[1] < b[1]]\n            if len(cross) < 2 or any(a[0] <= wb0[0] and a[1] <= wb0[1] and wb1[0] <= b[0] and wb1[1] <= b[1] for a, b in cross):\n                continue                         # one volume already holds the whole surface (smaller ones inside hulls etc. do no harm)\n            mn = np.array([wb0[0] - PAD, wb0[1] - PAD, top - min(max(wb1[2] - wb0[2], 16.0), 256.0)])\n            mx = np.array([wb1[0] + PAD, wb1[1] + PAD, top + 16.0])\n            o = (mn + mx) / 2\n            props = dict(PROPS, box_mins=\'%f %f %f\' % tuple(mn - o), box_maxs=\'%f %f %f\' % tuple(mx - o), indoor_outdoor_level=1)\n            m.new_entity(\'env_combined_light_probe_volume\', o, props)\n            n_vol += 1\n            n_wv += 1\n    c.log.append(\'probes: %s%d env_combined_light_probe_volume fitted to %d playable compartments (tiles up to %g units)%s\'\n                 % (\'replaced %d existing volumes with \' % len(existing) if existing else \'\', n_vol, len(regions), TILE,\n                    \'; %s count as walls: %d volume side(s) stop at their faces\' % (\'/\'.join(wall_classes), n_snap) if wall_classes else \'\')\n                 + (\'; %d pocket(s) inside a wall entity left to the volume around it\' % n_inside if n_inside else \'\')\n                 + (\'; %d box(es) cut where they reached into another compartment\' % n_split if n_split else \'\')\n                 + (\'; %d layer(s) holding a water surface kept as one volume across (no tile edges on the water)\' % n_merged if n_merged else \'\')\n                 + (\'; %d water surface(s) crossed by several volumes got one of their own (priority High)\' % n_wv if n_wv else \'\'))\n    c.todo.append(\'probes: after a full bake, check players / weapons are lit evenly; if a room looks off, check its probe volume covers it\')\n'
+_BUNDLED_VMAP_MODULES['lighting'] = '"""Stationary (dynamic) light pass.\n\nCS:GO lights import as Static (directlight 1, baked only), so weapons / players render black. This picks a minimal set of lights\nper sealed compartment and switches them to directlight 3 (Stationary: dynamic direct light, baked shadows; max 4 may overlap), with ranges trimmed so no point in the map is\ninside more than MAX_OVERLAP stationary lights. Compartments come from voxelising the world geometry and flood-filling\nthe empty space; compartments that see sky (moondome / skybox) count as lit by light_environment when the map has one.\n"""\nimport collections\nimport numpy as np\nimport dmx\n\nTOOL_PASS = (\'materials/tools/toolstrigger\', \'materials/tools/toolsclip\', \'materials/tools/toolsplayerclip\', \'materials/tools/toolsnpcclip\',\n             \'materials/tools/toolsinvisible\', \'materials/tools/toolsinvisibleladder\', \'materials/tools/toolsareaportal\', \'materials/tools/toolsoccluder\',\n             \'materials/tools/toolshint\', \'materials/tools/toolsskip\', \'materials/tools/toolsfog\', \'materials/tools/toolslight\', \'materials/tools/toolsblocklight\',\n             \'materials/tools/toolsblock_los\', \'materials/tools/toolsbuyzone\', \'materials/tools/toolsbombsite\')\nMAX_OVERLAP = 4\nLIGHT_CLASSES = (\'light_omni2\', \'light_spot\', \'light_barn\', \'light_rect\', \'light_capsule\', \'light_omni\', \'light_ortho\')\n\n_POLY_CACHE = None      # {(id(map), node): polygons} while share_polys(True): the probe, stationary-light and vis passes read the same meshes\n_VOX_CACHE = None       # while share_polys(True): the last grid voxelise() made (polygons, voxel size, origin, shape, grid)\n_LAB_CACHE = None       # while share_polys(True): (grid, labels, count) a pass labelled with share=True, for the next label_empty of the same grid\n\ndef share_polys(on):\n    """while on, mesh_polys returns each mesh\'s polygons from one extraction (only while no pass changes mesh geometry), world_polys\n    the same list every time, and voxelise the grid it already made for that list on the same grid"""\n    global _POLY_CACHE, _VOX_CACHE, _LAB_CACHE\n    _POLY_CACHE = {} if on else None\n    _VOX_CACHE = None\n    _LAB_CACHE = None\n\ndef mesh_polys(m, node):\n    """[(material, [p0, p1, ...])] for a CMapMesh, world space"""\n    if _POLY_CACHE is None:\n        return _mesh_polys(m, node)\n    k = (id(m), node)\n    r = _POLY_CACHE.get(k)\n    if r is None:\n        r = _POLY_CACHE[k] = _mesh_polys(m, node)\n    return r\n\ndef _mesh_polys(m, node):\n    """[(material, [p0, p1, ...])] for a CMapMesh, world space"""\n    md = m.g(node, b\'meshData\')\n    if md is None: return []\n    E = m.E\n    get = lambda k: dmx.get(E[md], k)\n    vdi, evi, eni, fei, fdi = get(b\'vertexDataIndices\'), get(b\'edgeVertexIndices\'), get(b\'edgeNextIndices\'), get(b\'faceEdgeIndices\'), get(b\'faceDataIndices\')\n    mats = [x.decode().lower() for x in get(b\'materials\') or []]\n    pos = None; matidx = None\n    for st in dmx.get(E[get(b\'vertexData\')], b\'streams\'):\n        if E[st][\'name\'].startswith(b\'position\'): pos = dmx.get(E[st], b\'data\')\n    for st in dmx.get(E[get(b\'faceData\')], b\'streams\'):\n        if E[st][\'name\'].startswith(b\'materialindex\'): matidx = dmx.get(E[st], b\'data\')\n    if pos is None or not fei: return []\n    o = m.g(node, b\'origin\', [0, 0, 0])\n    out = []\n    for f, e0 in enumerate(fei):\n        loop = []; e = e0\n        for _ in range(64):\n            v = evi[e]; p = pos[vdi[v]]; loop.append((p[0] + o[0], p[1] + o[1], p[2] + o[2]))\n            e = eni[e]\n            if e == e0: break\n        mi = matidx[fdi[f]] if matidx else 0\n        out.append((mats[mi] if mi < len(mats) else \'\', loop))\n    return out\n\ndef world_polys(m):\n    """polygons of world geometry (meshes not inside entities)"""\n    if _POLY_CACHE is not None and (\'world\', id(m)) in _POLY_CACHE:\n        return _POLY_CACHE[(\'world\', id(m))]\n    polys = []\n    def walk(n):\n        for c in m.children(n):\n            t = m.type(c)\n            if t == b\'CMapMesh\': polys.extend(mesh_polys(m, c))\n            elif t == b\'CMapGroup\': walk(c)\n    walk(m.world)\n    if _POLY_CACHE is not None: _POLY_CACHE[(\'world\', id(m))] = polys\n    return polys\n\n\n_BARY = {}\ndef _bary(n):\n    """the barycentric sample grid every triangle with n steps uses (as the per-triangle meshgrid / linspace did)"""\n    r = _BARY.get(n)\n    if r is None:\n        u, w = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n))\n        k = (u + w) <= 1\n        r = _BARY[n] = (u[k][:, None], w[k][:, None])\n    return r\n\ndef tri_batches(items, step, max_pts=1000000):\n    """items: (polygon points (k, 3) float64, tag). The points sampled over every fan triangle of every polygon, in batches of\n    triangles with the same sample count and tag: yields (points (m, 3), tag). Same points, far fewer numpy calls."""\n    groups = {}\n    for P, tag in items:\n        if len(P) < 3:\n            continue\n        a = P[0]\n        e1, e2, e3 = P[1:-1] - a, P[2:] - a, P[2:] - P[1:-1]\n        ns = (np.sqrt(np.maximum(np.maximum((e1 * e1).sum(1), (e2 * e2).sum(1)), (e3 * e3).sum(1))) / step).astype(int) + 2\n        for n in set(ns.tolist()):\n            sel = ns == n\n            g = groups.setdefault((n, tag), ([], [], []))\n            g[0].append(np.broadcast_to(a, (int(sel.sum()), 3))); g[1].append(e1[sel]); g[2].append(e2[sel])\n    for (n, tag), (A, E1, E2) in groups.items():\n        A, E1, E2 = np.concatenate(A), np.concatenate(E1), np.concatenate(E2)\n        uk, wk = _bary(n)\n        per = max(1, max_pts // len(uk))\n        for j in range(0, len(A), per):\n            q = A[j:j + per, None, :] + uk[None, :, :] * E1[j:j + per, None, :] + wk[None, :, :] * E2[j:j + per, None, :]\n            yield q.reshape(-1, 3), tag\n\ndef voxelise(polys, vs, extent=None):\n    pts_all = np.array([p for _, l in (extent if extent is not None else polys) for p in l], np.float64)\n    lo = pts_all.min(0) - 2 * vs; hi = pts_all.max(0) + 2 * vs\n    shape = tuple(int(x) for x in np.ceil((hi - lo) / vs))\n    global _VOX_CACHE\n    if _POLY_CACHE is not None and _VOX_CACHE is not None:\n        c_polys, c_vs, c_lo, c_shape, c_solid = _VOX_CACHE\n        if c_polys is polys and c_vs == vs and c_shape == shape and np.array_equal(c_lo, lo):\n            return c_solid.copy(), lo       # the same polygons on the same grid (the probe pass\'s, asked for again by the stationary lights)\n    solid = np.zeros(shape, np.uint8)   # 1 wall, 2 sky\n    voxelise_into(solid, lo, polys, vs)\n    if _POLY_CACHE is not None:\n        _VOX_CACHE = (polys, vs, lo.copy(), shape, solid.copy())\n    return solid, lo\n\ndef voxelise_into(solid, lo, polys, vs):\n    """rasterise more polygons into an existing voxelise() grid (each voxel keeps the highest kind: 1 wall, 2 sky)"""\n    top = np.array(solid.shape) - 1\n    items = ((np.array(loop, np.float64), 2 if (\'moondome\' in mat or \'toolsskybox\' in mat or \'skyvisblocker\' in mat) else 1) for mat, loop in polys if not mat.startswith(TOOL_PASS))\n    for q, kind in tri_batches(items, vs * 0.4):\n        idx = np.clip(np.floor((q - lo) / vs).astype(int), 0, top)\n        cur = solid[idx[:, 0], idx[:, 1], idx[:, 2]]\n        solid[idx[:, 0], idx[:, 1], idx[:, 2]] = np.maximum(cur, kind)     # one kind per batch: duplicates write the same value\n\ndef label_boxes(lab):\n    """bounding slices of every label (scipy find_objects), for label_cells"""\n    from scipy import ndimage\n    return ndimage.find_objects(lab)\n\ndef label_cells(lab, r, boxes):\n    """np.argwhere(lab == r), searched only inside label r\'s bounding box (same cells, same order)"""\n    sl = boxes[r - 1] if 0 < r <= len(boxes) else None\n    if sl is None:\n        return np.zeros((0, lab.ndim), np.intp)\n    return np.argwhere(lab[sl] == r) + np.array([s.start for s in sl], np.intp)\n\ndef label_empty(solid, share=False):\n    """labels of the empty space (scipy ndimage.label of solid == 0) -> (labels, count). share=True (while share_polys(True)): the result\n    is kept for the next label_empty of an identical grid, which gets it instead of labelling again (the probe pass\'s grid, labelled\n    once more by the stationary lights). Neither caller writes into the labels."""\n    global _LAB_CACHE\n    if _LAB_CACHE is not None:\n        c_solid, c_lab, c_n = _LAB_CACHE\n        _LAB_CACHE = None                     # handed out once: not held through the passes after it\n        if c_solid.shape == solid.shape and np.array_equal(c_solid, solid):\n            return c_lab, c_n\n    from scipy import ndimage\n    lab, n = ndimage.label(solid == 0)\n    if share and _POLY_CACHE is not None:\n        # the grid to compare the next one with: voxelise()\'s own kept copy when it is this grid (no second copy held), else a copy\n        v = _VOX_CACHE[4] if _VOX_CACHE is not None else None\n        _LAB_CACHE = (v if v is not None and v.shape == solid.shape and np.array_equal(v, solid) else solid.copy(), lab, n)\n    return lab, n\n\ndef label_mask(lab, regions, n):\n    """np.isin(lab, regions) for labels 0..n, through a lookup table (same result, faster on a big grid)"""\n    tbl = np.zeros(int(n) + 1, bool)\n    r = [int(x) for x in regions if 0 <= int(x) <= n]\n    if r:\n        tbl[r] = True\n    return tbl[lab]\n\ndef run(m, c, vs=32.0):\n    lights = m.by_class(*LIGHT_CLASSES)\n    if not lights: return\n    polys = world_polys(m)\n    if not polys: return\n    solid, lo = voxelise(polys, vs)\n    lab, n = label_empty(solid)\n    shape = np.array(solid.shape)\n    exterior = set(np.unique(np.concatenate([lab[0].ravel(), lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(), lab[:, :, 0].ravel(), lab[:, :, -1].ravel()])))\n    from scipy import ndimage\n    sky = ndimage.binary_dilation(solid == 2)\n    sky_labels = set(np.unique(lab[sky & (lab > 0)]))\n    has_env = bool(m.by_class(\'light_environment\'))\n    def vox(p): return tuple(np.clip(np.floor((np.array(p) - lo) / vs).astype(int), 0, shape - 1))\n    def region_of(p):\n        i = vox(p)\n        if lab[i]: return lab[i]\n        # light sits in a wall voxel: nearest empty voxel within 2 cells\n        best = None\n        for d in [(dx, dy, dz) for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2) for dz in (-2, -1, 0, 1, 2)]:\n            j = tuple(np.clip(np.array(i) + d, 0, shape - 1))\n            if lab[j] and (best is None or sum(x * x for x in d) < best[0]): best = (sum(x * x for x in d), lab[j])\n        return best[1] if best else 0\n    by_region = collections.defaultdict(list)\n    for e in lights:\n        by_region[region_of(m.origin(e))].append(e)\n    # region voxel centres (subsampled) for coverage / overlap checks\n    sizes = np.bincount(lab.ravel(), minlength=n + 1)          # voxels per label (was ndimage.sum of a ones grid: same counts)\n    boxes = label_boxes(lab)\n    centres = {}\n    for r in by_region:\n        if r == 0 or r in exterior: continue\n        idx = label_cells(lab, r, boxes)\n        if len(idx) > 4000: idx = idx[np.random.RandomState(r).choice(len(idx), 4000, replace=False)]\n        centres[r] = lo + (idx + 0.5) * vs\n    chosen = []            # (entity, pos, range)\n    all_samples = np.concatenate(list(centres.values())) if centres else np.zeros((0, 3))\n    overlap = np.zeros(len(all_samples), np.int32)\n    offs = {}; k = 0\n    for r, pts in centres.items(): offs[r] = (k, k + len(pts)); k += len(pts)\n    already = [e for e in lights if m.P(e, \'directlight\') in (\'2\', \'3\')]\n    for e in already:\n        p = np.array(m.origin(e)); rg = float(m.P(e, \'range\', \'512\') or 512)\n        overlap += (np.linalg.norm(all_samples - p, axis=1) < rg)\n    # rooms players can reach (spawns / teleport targets) with no light at all get a new stationary light first\n    play = collections.Counter(region_of(m.origin(e)) for e in m.by_class(\'info_player_terrorist\', \'info_player_counterterrorist\', \'info_teleport_destination\'))\n    unlit = [r for r in play if r and r not in exterior and r not in by_region and sizes[r] >= 8]\n    tmpl = next(iter(m.by_class(\'light_omni2\')), None)\n    added = 0\n    for r in unlit:\n        idx = label_cells(lab, r, boxes)\n        want = np.array([idx[:, 0].mean(), idx[:, 1].mean(), idx[:, 2].max() - 1])\n        v = idx[np.argmin(((idx - want) ** 2).sum(1))]\n        p = lo + (v + 0.5) * vs\n        rg = float(np.linalg.norm((idx - v) * vs, axis=1).max()) + 64\n        while rg > 128 and (overlap[np.linalg.norm(all_samples - p, axis=1) < rg] >= MAX_OVERLAP).any(): rg *= 0.85\n        props = {a[0].decode(): a[2].decode() for a in m.props(tmpl)[\'attrs\'] if a[0] not in (b\'classname\', b\'targetname\')} if tmpl else {}\n        props.update({\'directlight\': \'3\', \'range\': \'%.0f\' % rg, \'enabled\': \'1\', \'color\': \'255 255 255\'})\n        m.new_entity(\'light_omni2\', p, props); added += 1\n        overlap += (np.linalg.norm(all_samples - p, axis=1) < rg)\n    if added: c.log.append(\'added %d stationary light_omni2 to sealed rooms with spawns / teleport destinations that had no light at all\' % added)\n    report = {}; skipped_sky = 0\n    MIN_VOX = 64                                          # smaller pockets (lamp housings, vents) don\'t count as rooms\n    regions = [r for r in by_region if r and r not in exterior and r in centres and sizes[r] >= MIN_VOX]\n    if has_env: skipped_sky = sum(1 for r in regions if r in sky_labels); regions = [r for r in regions if r not in sky_labels]\n    regions = [r for r in regions if not any(e in already for e in by_region[r])]\n    covered = {r: np.zeros(len(centres[r]), bool) for r in regions}\n    def fit(p, rg):\n        while rg >= 128:\n            if not (overlap[np.linalg.norm(all_samples - p, axis=1) < rg] >= MAX_OVERLAP).any(): return rg\n            rg *= 0.85\n        return None\n    def take(r, e, p, rg):\n        nonlocal overlap\n        chosen.append((e, p, rg)); overlap += (np.linalg.norm(all_samples - p, axis=1) < rg)\n        covered[r] |= np.linalg.norm(centres[r] - p, axis=1) < rg\n    # pass 1: every room gets one light, smallest rooms first so the big ones can\'t crowd them out\n    for r in sorted(regions, key=lambda r: sizes[r]):\n        pts = centres[r]; best = None\n        for e in by_region[r]:\n            p = np.array(m.origin(e)); rg0 = float(m.P(e, \'range\', \'512\') or 512)\n            d = np.linalg.norm(pts - p, axis=1)\n            rg = fit(p, max(min(rg0, float(np.percentile(d, 95)) + 64), 192.0))\n            if rg is None: continue\n            gain = int((d < rg).sum())\n            if best is None or gain > best[0]: best = (gain, e, p, rg)\n        if best: take(r, best[1], best[2], best[3])\n        report[r] = 1 if best else 0\n    # pass 2: top up rooms that are still mostly uncovered\n    for r in sorted(regions, key=lambda r: covered[r].mean()):\n        pts = centres[r]\n        while report[r] and report[r] < 6 and covered[r].mean() < 0.85:\n            best = None\n            for e in by_region[r]:\n                if any(e is x[0] for x in chosen): continue\n                p = np.array(m.origin(e)); rg0 = float(m.P(e, \'range\', \'512\') or 512)\n                d = np.linalg.norm(pts - p, axis=1); left = d[~covered[r]]\n                if not len(left): continue\n                rg = fit(p, max(min(rg0, float(np.percentile(left, 90)) + 64), 192.0))\n                if rg is None: continue\n                gain = int(((d < rg) & ~covered[r]).sum())\n                if best is None or gain > best[0]: best = (gain, e, p, rg)\n            if best is None or best[0] < 0.08 * len(pts): break\n            take(r, best[1], best[2], best[3]); report[r] += 1\n    report = [(r, len(by_region[r]), report[r], round(float(covered[r].mean()), 2)) for r in regions]\n    for e, p, rg in chosen:\n        m.setp(e, \'directlight\', \'3\')\n        old = float(m.P(e, \'range\', \'0\') or 0)\n        if rg < old - 1: m.setp(e, \'range\', \'%.0f\' % rg)\n    none = [x for x in report if x[2] == 0]\n    if none: c.todo.append(\'%d compartments could not get a stationary light without going over %d overlapping - check them\' % (len(none), MAX_OVERLAP))\n    c.log.append(\'stationary lights: %d of %d lights switched Static -> Stationary (directlight 3) across %d sealed compartments, ranges trimmed so no spot is inside more than %d%s\'\n                 % (len(chosen), len(lights), len(report), MAX_OVERLAP, \'; %d compartments open to sky left to light_environment\' % skipped_sky if skipped_sky else \'\'))\n    weak = [x for x in report if x[3] < 0.6]\n    if weak: c.todo.append(\'%d compartments only partly covered by stationary light (overlap cap) - check weapons are lit there\' % len(weak))\n    return report\n'
+_BUNDLED_VMAP_MODULES['visfit'] = '"""Vis compile time: hint boxes fitted to the play space, and sky shells out of vis where nothing needs them.\n\nThe CS2 vis compile (VIS3) spends most of its time clustering, sampling line of sight and merging clusters down to the 4,096 cap.\nHow many clusters it starts with depends on the visibility_hint that governs each part of the map (where hints overlap, the\nhighest resolution wins). So hints should only be fine where players can actually stand.\n\n1. Playable air: empty space at VS-unit voxels (world meshes that block players, incl. clips, detail and sky shells) connected\n   to a spawn or teleport destination, plus sealed compartments that hold gameplay entities (buttons, doors, triggers, trains,\n   weapons). The open void around the map never counts.\n2. Walkable band: playable air up to BAND units above something to stand on (world or entity meshes). Air inside a big active\n   trigger_hurt / trigger_teleport (HAZ_MIN) is not playable: players never stay there (deep kill water, death pits).\n3. Hints, on a 256-unit grid so they line up with the Lowest regions, Low and Lower never overlapping:\n     Low    (hintType 3, 64-unit grid)                         cells holding walkable band\n     Lower  (hintType 8, 64-unit grid, fewer initial clusters)  other playable air next to geometry (high ceilings, shafts)\n     Lowest (hintType 9, 256-unit grid)                         one box over the whole map: void, sealed-off rooms, open sky\n   Open sky far above an outdoor area gets no box of its own, so it falls to Lowest. all_lower=True makes the Low cells Lower too\n   (for maps whose vis merge stalls, e.g. mg_egypt_course). Boxes are merged while at least 75% (then 60%, 50%) of a box is its\n   own cells, aiming for at most 100 boxes.\n4. Sky shells (meshes whose faces are all sky, moondome / toolsskybox, apart from toolsnodraw faces vis ignores) get Exclude\n   from Vis. sky_shells=\'sealed\' (default): only shells not needed to close playable air, tested on vis-relevant geometry\n   only; a shell that closes playable air (or the air behind geometry vis ignores that playable air opens into) is put back in vis. In mg_divine the three rooms whose only shell was excluded\n   were the three where weapons could not be picked up by walking over them (the rooms whose shell stayed in vis were\n   fine). sky_shells=\'all\': every one (a sky shell never hides anything that exists, so it only adds vis surface, and vis\n   time follows vis surface: piratewars 108k regions with its sea\'s shell in vis, 46k without).\n5. Optional extra_visex_box (world box): every world mesh entirely inside it is excluded from vis too (an unreachable\n   ex-3D-skybox, for example).\nExisting visibility_hint entities are replaced.\n"""\nimport collections\nimport numpy as np\nfrom scipy import ndimage\nimport dmx\nfrom lighting import mesh_polys, tri_batches, label_mask\n\nPLAY = (\'info_player_counterterrorist\', \'info_player_terrorist\', \'info_player_start\', \'info_teleport_destination\')\nACTIVE = (\'func_button\', \'func_rot_button\', \'func_door\', \'func_door_rotating\', \'func_movelinear\', \'trigger_multiple\', \'trigger_once\',\n          \'trigger_teleport\', \'game_player_equip\', \'point_teleport\', \'func_tracktrain\', \'func_rotating\', \'func_physbox\')\nPHYS_PASS = (\'materials/tools/toolstrigger\', \'materials/tools/toolshint\', \'materials/tools/toolsskip\', \'materials/tools/toolsfog\',\n             \'materials/tools/toolslight\', \'materials/tools/toolsblocklight\', \'materials/tools/toolsblock_los\', \'materials/tools/toolsbuyzone\',\n             \'materials/tools/toolsbombsite\', \'materials/tools/toolsareaportal\', \'materials/tools/toolsoccluder\', \'materials/tools/toolsvisblocker\')\nCELL = 256.0\nBAND = 160.0\nAUTO_LOW_CELLS = 2000   # all_lower=\'auto\': more 256-unit cells of walkable band than this -> all Lower (piratewars 732 builds fine; mg_hellz 2861 stalled in Merge vis clusters)\nHAZ_MIN = 0.5e9   # trigger volumes at least this big (cubic units) that hurt or teleport count as not playable (deep kill water, death pits)\nCODE = {\'Low\': \'3\', \'Lower\': \'8\', \'Lowest\': \'9\'}\n\ndef is_sky(x):\n    return \'moondome\' in x or x.startswith((\'materials/tools/toolsskybox\', \'materials/tools/skyvisblocker\'))   # toolsskybox, the sky vis blocker (SKY_MATERIAL), the sky occluder of older runs\n\ndef is_shell(mats):\n    # sky shells: every face sky (moondome / toolsskybox), or sky plus faces vis ignores anyway (toolsnodraw), e.g. a sky wall rebuilt as a box\n    return bool(mats) and any(is_sky(x) for x in mats) and all(is_sky(x) or x == \'materials/tools/toolsnodraw.vmat\' for x in mats)\n\ndef vis_relevant(mat):\n    if \'moondome\' in mat: return True\n    if mat.startswith(\'materials/tools/\'):\n        return mat.startswith((\'materials/tools/toolsskybox\', \'materials/tools/skyvisblocker\', \'materials/tools/toolssolidblocklight\', \'materials/tools/toolsvisblocker\'))\n    return True\n\ndef meshes(m):\n    par = {n: p for n, p in m.walk()}\n    def in_ent(n):\n        p = par.get(n)\n        while p is not None:\n            if m.type(p) == b\'CMapEntity\': return p\n            p = par.get(p)\n        return None\n    out = []\n    for n, _ in m.walk():\n        if m.type(n) != b\'CMapMesh\': continue\n        pl = mesh_polys(m, n); mats = {x for x, _ in pl}\n        a = dmx.geta(m.E[n], b\'visexclude\')\n        out.append(dict(n=n, ent=in_ent(n), polys=pl, mats=mats, shell=is_shell(mats), visex=bool(a and a[2])))\n    return out\n\ndef raster(polys, lo, shape, vs, grid):\n    def items():\n        for L in polys:\n            L = np.asarray(L, np.float64)\n            if (np.floor((L.max(0) - lo) / vs) < 0).any() or (np.floor((L.min(0) - lo) / vs) >= shape).any(): continue\n            yield L, 0\n    for q, _ in tri_batches(items(), vs * 0.4):\n        idx = np.floor((q - lo) / vs).astype(int)\n        idx = idx[((idx >= 0) & (idx < shape)).all(1)]\n        grid[idx[:, 0], idx[:, 1], idx[:, 2]] = True\n\ndef _border(lab):\n    return set(np.unique(np.concatenate([lab[0].ravel(), lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(),\n                                         lab[:, :, 0].ravel(), lab[:, :, -1].ravel()]))) - {0}\n\ndef boxes_from_cells(cells):\n    left = set(cells); out = []\n    while left:\n        i, j, k = min(left)\n        x1 = i\n        while (x1 + 1, j, k) in left: x1 += 1\n        y1 = j\n        while all((x, y1 + 1, k) in left for x in range(i, x1 + 1)): y1 += 1\n        z1 = k\n        while all((x, y, z1 + 1) in left for x in range(i, x1 + 1) for y in range(j, y1 + 1)): z1 += 1\n        for x in range(i, x1 + 1):\n            for y in range(j, y1 + 1):\n                for z in range(k, z1 + 1): left.discard((x, y, z))\n        out.append(((i, j, k), (x1 + 1, y1 + 1, z1 + 1)))\n    return out\n\ndef merge_boxes(boxes, own, other, fill=0.75):\n    """join boxes whose union is mostly own cells and holds none of the other hint type\'s cells (boxes stay disjoint)"""\n    boxes = [(tuple(a), tuple(b)) for a, b in boxes]\n    if len(boxes) < 2: return boxes\n    allc = np.array(list(own | other))\n    o = allc.min(0); sz = allc.max(0) - o + 1\n    def cum(cs):\n        g = np.zeros(sz + 1, np.int32)\n        for c in cs: g[tuple(np.array(c) - o + 1)] = 1\n        return g.cumsum(0).cumsum(1).cumsum(2)\n    O, T = cum(own), cum(other)\n    def cnt(S, a, b):        # a, b: (k, 3) arrays of box corners -> cell counts of all k boxes\n        a = np.asarray(a) - o; b = np.asarray(b) - o\n        x0, y0, z0 = a[:, 0], a[:, 1], a[:, 2]; x1, y1, z1 = b[:, 0], b[:, 1], b[:, 2]\n        return (S[x1, y1, z1] - S[x0, y1, z1] - S[x1, y0, z1] - S[x1, y1, z0] + S[x0, y0, z1] + S[x0, y1, z0] + S[x1, y0, z0] - S[x0, y0, z0]).astype(np.int64)\n    while len(boxes) > 1:\n        A = np.array([bx[0] for bx in boxes]); B = np.array([bx[1] for bx in boxes])\n        best = None\n        for i in range(len(boxes)):\n            ua = np.minimum(A[i], A[i + 1:]); ub = np.maximum(B[i], B[i + 1:])\n            vols = np.prod(ub - ua, axis=1)          # every candidate\'s volume in one call\n            if not len(vols): continue\n            ns, ts = cnt(O, ua, ub), cnt(T, ua, ub)   # every candidate\'s cell counts in one call\n            for a, b, v, n, tn in zip(ua, ub, vols, ns, ts):\n                v = int(v)\n                if v > 4096: continue\n                n = int(n)\n                if n / v < fill or (best and n / v <= best[0]) or tn: continue\n                ins = np.all((A >= a) & (B <= b), 1); ovl = np.all((A < b) & (B > a), 1)\n                if (ovl & ~ins).any(): continue\n                best = (n / v, tuple(a), tuple(b), ins)\n        if not best: break\n        _, a, b, ins = best\n        boxes = [bx for k, bx in enumerate(boxes) if not ins[k]] + [(a, b)]\n    return boxes\n\ndef plan(m, all_lower=False, extra_visex_box=None, vs=None, margin=256.0, sky_shells=\'sealed\'):\n    ms = meshes(m)\n    world = [x for x in ms if x[\'ent\'] is None]\n    allp = np.array([p for x in world for _, l in x[\'polys\'] for p in l])\n    lo = allp.min(0) - margin; hi = allp.max(0) + margin\n    if vs is None:     # keep the grids within the cloud workspace\'s memory\n        vs = next((v for v in (16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0) if np.prod(np.ceil((hi - lo) / v)) < 1.2e8), 128.0)   # mg_divine is 31k x 32k x 15k units: 48 was not enough\n    shape = np.array([int(v) for v in np.ceil((hi - lo) / vs)])\n    phys = np.zeros(shape, bool); visg = np.zeros(shape, bool); ent = np.zeros(shape, bool); sh = np.zeros(shape, np.int32)\n    raster([l for x in world for mt, l in x[\'polys\'] if not mt.startswith(PHYS_PASS)], lo, shape, vs, phys)\n    raster([l for x in world if not x[\'visex\'] and not x[\'shell\'] for mt, l in x[\'polys\'] if vis_relevant(mt)], lo, shape, vs, visg)\n    raster([l for x in ms if x[\'ent\'] is not None for mt, l in x[\'polys\'] if not mt.startswith(PHYS_PASS)], lo, shape, vs, ent)\n    shells = [x for x in world if x[\'shell\']]\n    for si, x in enumerate(shells, 1):\n        g = np.zeros(shape, bool); raster([l for _, l in x[\'polys\']], lo, shape, vs, g); sh[g] = si\n    lab, n_lab = ndimage.label(~(phys | (sh > 0)))\n    def comp_at(p, r=3):\n        i = np.floor((np.array(p, float) - lo) / vs).astype(int)\n        for rr in range(r + 1):\n            v = lab[tuple(slice(max(0, i[k] - rr), i[k] + rr + 1) for k in range(3))]; v = v[v > 0]\n            if v.size: return int(np.bincount(v).argmax())\n        return 0\n    seeds = {comp_at(np.array(m.origin(e), float) + [0, 0, 36]) for e in m.by_class(*PLAY)} - {0}\n    act = {comp_at(m.origin(e), 2) for e in m.entities() if m.cls(e) in ACTIVE or m.cls(e).startswith(\'weapon_\')} - {0}\n    border = _border(lab)\n    comps = (seeds | act) - border\n    P = label_mask(lab, comps, n_lab)\n    del lab\n    # air filled by a big active trigger_hurt (damage > 0) / trigger_teleport: players never stay there (piratewars\' deep water hurts\n    # 10/s from just under the surface to the sea floor), so no fine hint over it; it falls to Lowest\n    haz = np.zeros(shape, bool); hazv = 0.0\n    for e in m.by_class(\'trigger_hurt\', \'trigger_teleport\'):\n        if (m.P(e, \'StartDisabled\', \'0\') or \'0\').strip() == \'1\': continue\n        if m.cls(e) == \'trigger_hurt\':\n            try:\n                if float(m.P(e, \'damage\', \'0\') or 0) <= 0: continue\n            except ValueError:\n                continue\n        bb = m.bounds(e)\n        if not bb: continue\n        vol = float(np.prod(np.array(bb[1]) - np.array(bb[0])))\n        if vol < HAZ_MIN: continue\n        a = np.clip(np.floor((np.array(bb[0]) - lo) / vs).astype(int), 0, shape); b = np.clip(np.ceil((np.array(bb[1]) - lo) / vs).astype(int), 0, shape)\n        haz[a[0]:b[0], a[1]:b[1], a[2]:b[2]] = True\n    hazv = float((P & haz).sum()) * vs ** 3 / 1e9\n    P &= ~haz\n    del haz\n    solid = phys | (sh > 0) | ent\n    band = np.zeros(shape, bool)\n    for k in range(1, int(BAND / vs) + 1):\n        band[:, :, k:] |= solid[:, :, :-k]\n    band &= P\n    del solid\n    def cells_of(mask):\n        idx = np.argwhere(mask)\n        cells = np.floor((lo + (idx + 0.5) * vs) / CELL).astype(int)\n        if not len(cells): return set()\n        mn = cells.min(0)                        # each cell once: marked in a grid of cells (np.unique(axis=0) sorted every voxel\'s triple)\n        occ = np.zeros(tuple(cells.max(0) - mn + 1), bool)\n        occ[cells[:, 0] - mn[0], cells[:, 1] - mn[1], cells[:, 2] - mn[2]] = True\n        return set(map(tuple, (np.argwhere(occ) + mn).tolist()))\n    pc, bc = cells_of(P), cells_of(band)\n    geo = cells_of((phys & (sh == 0)) | visg | ent)\n    low = set(bc); lower = (pc - low) & geo\n    auto = None\n    if all_lower == \'auto\':          # big maps: the Low cells alone give VIS3 more clusters than its merge step gets through\n        auto = len(low); all_lower = auto > AUTO_LOW_CELLS\n    if all_lower: lower |= low; low = set()\n    for fill in (0.75, 0.6, 0.5):\n        hints = [(\'Low\', a, b) for a, b in merge_boxes(boxes_from_cells(low), low, lower, fill)] + \\\n                [(\'Lower\', a, b) for a, b in merge_boxes(boxes_from_cells(lower), lower, low, fill)]\n        if len(hints) <= 100: break\n    hints = [(t, np.array(a) * CELL, np.array(b) * CELL) for t, a, b in hints]\n    hints.append((\'Lowest\', np.floor(allp.min(0) / 256) * 256 - 256, np.ceil(allp.max(0) / 256) * 256 + 256))\n    # sky shells: keep the ones bordering playable air that is open once all sky shells are gone\n    vl, _ = ndimage.label(~visg)\n    leaky = P & np.isin(vl, list(_border(vl)))\n    del vl\n    # the air that leak runs through with the shells in place: a shell is needed wherever that air ends on it, also when playable\n    # air only reaches it through geometry vis ignores (mg_divine\'s level chooser: a func_detail floor over a sky slab; only the\n    # walls next to playable air were kept, the room leaked through its floor and its knife could not be picked up)\n    fl, _ = ndimage.label(~(visg | (sh > 0)))\n    ids = np.unique(fl[leaky]); ids = ids[ids > 0]\n    reach = np.isin(fl, ids) if len(ids) else leaky\n    del fl\n    near_leak = ndimage.binary_dilation(reach, iterations=2)\n    del reach\n    keep_ids = set(np.unique(sh[near_leak & (sh > 0)])) - {0} if sky_shells == \'sealed\' else set()\n    exclude = [x for si, x in enumerate(shells, 1) if si not in keep_ids and not x[\'visex\']]\n    include = [x for si, x in enumerate(shells, 1) if si in keep_ids and x[\'visex\']]\n    extra = []\n    if extra_visex_box is not None:\n        a, b = np.array(extra_visex_box[0], float), np.array(extra_visex_box[1], float)\n        for x in world:\n            if x[\'visex\'] or x[\'shell\']: continue\n            bb = m.bounds(x[\'n\'])\n            if bb and (np.array(bb[0]) >= a).all() and (np.array(bb[1]) <= b).all(): extra.append(x)\n    stats = dict(vs=vs, hazard=hazv, play=P.sum() * vs ** 3 / 1e9, band=band.sum() * vs ** 3 / 1e9, shells=len(shells), kept=len(keep_ids),\n                 hints=dict(collections.Counter(h[0] for h in hints)))\n    return dict(hints=hints, exclude=exclude, include=include, extra=extra, stats=stats, auto=auto, all_lower=bool(all_lower))\n\ndef apply(m, pl):\n    for e in m.by_class(\'visibility_hint\'): m.remove_node(e)\n    for t, mn, mx in pl[\'hints\']:\n        o = (mn + mx) / 2\n        m.new_entity(\'visibility_hint\', o, {\'box_mins\': \' \'.join(\'%g\' % v for v in mn - o), \'box_maxs\': \' \'.join(\'%g\' % v for v in mx - o),\n                                            \'hintType\': CODE[t]})\n    for x in pl[\'exclude\'] + pl[\'extra\']:\n        a = dmx.geta(m.E[x[\'n\']], b\'visexclude\')\n        if a: a[2] = True\n        else: dmx.set_(m.E[x[\'n\']], b\'visexclude\', dmx.T_BOOL, True)\n    for x in pl.get(\'include\', []):\n        a = dmx.geta(m.E[x[\'n\']], b\'visexclude\')\n        if a: a[2] = False\n\ndef run(m, c, all_lower=False, extra_visex_box=None, sky_shells=\'sealed\'):\n    old = collections.Counter({\'3\': \'Low\', \'8\': \'Lower\', \'9\': \'Lowest\', \'2\': \'Medium\', \'0\': \'High\', \'1\': \'Normal\', \'10\': \'Reduced\'}\n                              .get(m.P(e, \'hintType\', \'\'), \'?\') for e in m.by_class(\'visibility_hint\'))\n    pl = plan(m, all_lower, extra_visex_box, sky_shells=sky_shells)\n    apply(m, pl)\n    s = pl[\'stats\']; h = s[\'hints\']\n    c.log.append(\'visfit (%g-unit voxels): %.1f billion cubic units of playable air, %.1f of it walkable band (%.1f inside big hurt / teleport triggers left out); hints %d Low, %d Lower, %d Lowest%s\'\n                 % (s[\'vs\'], s[\'play\'], s[\'band\'], s[\'hazard\'], h.get(\'Low\', 0), h.get(\'Lower\', 0), h.get(\'Lowest\', 0),\n                    (\' (replacing \' + \', \'.join(\'%d %s\' % (v, k) for k, v in old.items()) + \')\') if old else \'\'))\n    if pl.get(\'auto\') is not None:\n        c.log.append(\'visfit: %d cells of walkable band (256 units) -> %s (all_lower auto, limit %d)\'\n                     % (pl[\'auto\'], \'all Lower: a vis compile this big stalls in Merge vis clusters with Low\' if pl[\'all_lower\'] else \'Low kept\', AUTO_LOW_CELLS))\n    if s[\'shells\']:\n        c.log.append(\'visfit: %d of %d sky shell meshes set to Exclude from Vis%s\'\n                     % (len(pl[\'exclude\']), s[\'shells\'], (\', %d kept in vis because they close playable air (%d of them put back)\' % (s[\'kept\'], len(pl[\'include\']))) if sky_shells == \'sealed\'\n                        else (\' (the others already were)\' if len(pl[\'exclude\']) < s[\'shells\'] else \'\')))\n    if pl[\'extra\']: c.log.append(\'visfit: %d meshes inside %s set to Exclude from Vis\' % (len(pl[\'extra\']), extra_visex_box))\n    c.todo.append(\'vis: if anything pops in or out of view where players stand, change the nearest Lower hint to Low (or Low to Medium)\')\n    return pl\n'
+_BUNDLED_VMAP_MODULES['probes'] = '"""Light probe pass: env_combined_light_probe_volume fitted to each playable compartment.\n\nPlayers, weapons and props get their indirect light from light probe volumes; without them they render dark.\nUnlike daylight.py (one slab per 2048 units along the map\'s longest axis), this fits volumes to the actual\nempty space of each compartment a player can reach, split into tiles of at most TILE units so no single\nvolume covers a huge empty bounding box.\n\nPlayable compartments: empty-space regions (world geometry voxelised and flood-filled, as in lighting.py)\nholding a spawn or teleport destination. The open void outside the map never counts.\nExisting probe volumes are left alone unless replace=True.\n"""\nimport numpy as np\nfrom lighting import world_polys, mesh_polys, voxelise, voxelise_into, label_empty, label_boxes, label_cells, label_mask\n\nSEEDS = (\'info_player_counterterrorist\', \'info_player_terrorist\', \'info_player_start\', \'info_teleport_destination\')\nPROBE_CLASSES = (\'env_combined_light_probe_volume\', \'env_light_probe_volume\')\nTILE = 2048.0      # max volume edge length\nFOREIGN_MAX = 0.05      # most of another compartment\'s voxels a volume\'s box may hold, against its own\nMIN_SPLIT = 256.0       # boxes this small across are not cut further\nPAD = 48.0         # extra space around the compartment so probes cover the walls\nMIN_VOX = 8        # ignore tiny pockets\n\nPROPS = dict(StartDisabled=0, cubemaptexture=\'\', bakenearz=\'2.0\', bakefarz=\'4096.0\', lightgroup=\'\', moveable=0,\n             lightprobetexture=\'\', voxel_size=\'48.0\', flood_fill=1, voxelize=1, light_probe_volume_from_cubemap=0,\n             storage=-1, indoor_outdoor_level=0, edge_fade_dists=\'0 32 0\', clientSideEntity=1)\n\n\ndef run(m, c, vs=32.0, replace=False, wall_classes=(), water_merge=0.0, share_labels=False):\n    """wall_classes: brush entities (e.g. func_breakable) that count as walls: compartments are split at them (a room reached only\n    through one still gets its volume) and a volume side that meets one stops at its face instead of padding into it.\n    water_merge: the TILE layer holding a func_water\'s surface is not split sideways (one volume across it) while it is at most this\n    wide. Each volume bakes its own cubemap and probes, and water shows every tile edge as a step in its reflection and fog\n    lighting (piratewars: a 3 x 3 grid of 2048-unit squares on the sea). 0 = off.\n    share_labels: the stationary light pass runs next on the same grid: its labels are kept for it (only with no wall entities, when\n    they are the labels of exactly that grid; with walls they would be held while the walls are labelled in, for nothing)."""\n    existing = m.by_class(*PROBE_CLASSES)\n    if existing and not replace:\n        c.log.append(\'probes: map already has %d light probe volumes - left alone (run the probes_replace pass to refit them)\' % len(existing))\n        return\n    polys = world_polys(m)\n    if not polys:\n        c.todo.append(\'probes: no world geometry found - no probe volumes added\')\n        return\n    walls = [e for e in m.entities() if m.cls(e) in wall_classes]\n    wpolys = [p for e in walls for ch in m.children(e) if m.type(ch) == b\'CMapMesh\' for p in mesh_polys(m, ch)]\n    wboxes = [b for b in (m.bounds(e) for e in walls) if b]\n    solid, lo = voxelise(polys, vs, extent=polys + wpolys)   # same grid as below, walls left out\n    with_walls = solid.copy() if wpolys else None\n    lab, n_lab = label_empty(solid, share=share_labels and not wpolys)\n    shape = np.array(lab.shape)\n\n    def border_of(lab):\n        return set(np.unique(np.concatenate([lab[0].ravel(), lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(),\n                                             lab[:, :, 0].ravel(), lab[:, :, -1].ravel()]))) - {0}\n    border = border_of(lab)\n\n    def region_at(p, r=2):\n        i = np.clip(np.floor((np.asarray(p, float) - lo) / vs).astype(int), 0, shape - 1)\n        for rr in range(r + 1):\n            v = lab[tuple(slice(max(0, i[k] - rr), i[k] + rr + 1) for k in range(3))]\n            v = v[v > 0]\n            if v.size: return int(np.bincount(v).argmax())\n        return 0\n\n    regions, leaked = set(), 0\n    for e in m.by_class(*SEEDS):\n        r = region_at(np.array(m.origin(e), float) + [0, 0, 36])\n        if r in border: leaked += 1\n        elif r: regions.add(r)\n    if leaked:\n        c.todo.append(\'probes: %d spawns / teleport destinations sit in space connected to the outside of the map (a leak?) - no probes there\' % leaked)\n    if not regions:\n        c.todo.append(\'probes: no sealed playable compartments found - no probe volumes added\')\n        return\n    if wpolys:                                       # split the playable space again with the walls in\n        playable = label_mask(lab, regions, n_lab)\n        del lab\n        voxelise_into(with_walls, lo, wpolys, vs)        # the same grid with the walls added (was a second full voxelise)\n        solid = with_walls\n        lab, _ = label_empty(solid)\n        border = border_of(lab)\n        regions = set(int(x) for x in np.unique(lab[playable & (lab > 0)])) - border\n        del playable\n\n    for e in existing: m.remove_node(e)\n    n_vol = n_snap = n_merged = n_inside = n_split = 0\n    reg_arr = np.array(sorted(regions))\n    made = []\n    waters = [tuple(np.array(x, float) for x in b) for b in (m.bounds(e) for e in m.by_class(\'func_water\')) if b]\n    # func_waters that touch at the same surface height are one water to the eye (a pool built of two brushes: mg_divine has a\n    # 16-unit strip along a pool\'s side as a func_water of its own). Each got its own thin volume below and the seam between the\n    # two showed in the reflection and fog: touching ones count as one surface here\n    merged_w = True\n    while merged_w:\n        merged_w = False\n        for i_ in range(len(waters)):\n            for j_ in range(i_ + 1, len(waters)):\n                a0, a1 = waters[i_]\n                b0, b1 = waters[j_]\n                if abs(a1[2] - b1[2]) <= 1.0 and a0[0] <= b1[0] + 1.0 and b0[0] <= a1[0] + 1.0 and a0[1] <= b1[1] + 1.0 and b0[1] <= a1[1] + 1.0:\n                    waters[i_] = (np.minimum(a0, b0), np.maximum(a1, b1))\n                    del waters[j_]\n                    merged_w = True\n                    break\n            if merged_w:\n                break\n    boxes = label_boxes(lab)\n    for r in sorted(regions):\n        idx = label_cells(lab, r, boxes)\n        if len(idx) < MIN_VOX: continue\n        P = lo + (idx + 0.5) * vs\n        tile = np.floor((P - P.min(0)) / TILE).astype(int)\n        if water_merge > 0 and waters:\n            span = P.max(0) - P.min(0)\n            layers = set()\n            for wb0, wb1 in waters:\n                if (wb1[:2] < P.min(0)[:2]).any() or (wb0[:2] > P.max(0)[:2]).any():\n                    continue\n                if P.min(0)[2] <= wb1[2] <= P.max(0)[2]:\n                    layers.add(int(np.floor((wb1[2] - P.min(0)[2]) / TILE)))\n            if layers and max(span[0], span[1]) <= water_merge:\n                lay = np.isin(tile[:, 2], list(layers))\n                tile[lay, 0] = 0\n                tile[lay, 1] = 0\n                n_merged += len(layers)\n        # the bounds of each tile\'s voxels, tiles in np.unique(tile, axis=0)\'s order: the voxels sorted by tile once (it was that np.unique,\n        # then a scan of the whole region for every tile)\n        tdim = tile.max(0) + 1\n        tkey = (tile[:, 0] * tdim[1] + tile[:, 1]) * tdim[2] + tile[:, 2]\n        tord = np.argsort(tkey, kind=\'stable\')\n        tkey = tkey[tord]\n        tstart = np.flatnonzero(np.concatenate(([True], tkey[1:] != tkey[:-1])))\n        Ps = P[tord]\n        tends = list(tstart[1:]) + [len(Ps)]\n        del tord, tkey\n        # a tile\'s box can reach into another compartment (another level beside or under it, round a corner): that space would take\n        # this volume\'s light and cubemap. A box holding more than FOREIGN_MAX of another compartment\'s voxels (against its own) is cut in\n        # two across its longest side at its voxels\' median, again until it doesn\'t or is MIN_SPLIT across (mg_hellz: the layer kept whole\n        # for its water spread 4576 units over two other levels)\n        pieces, stack = [], [Ps[s0:s1] for s0, s1 in zip(tstart, tends)]\n        while stack:\n            Q = stack.pop()\n            a0 = np.clip(np.floor((Q.min(0) - vs / 2 - PAD - lo) / vs).astype(int), 0, None)\n            a1 = np.minimum(np.ceil((Q.max(0) + vs / 2 + PAD - lo) / vs).astype(int), lab.shape)\n            sub = lab[a0[0]:a1[0], a0[1]:a1[1], a0[2]:a1[2]]\n            foreign = int((np.isin(sub, reg_arr) & (sub != r)).sum())\n            ext = Q.max(0) - Q.min(0)\n            k = int(np.argmax(ext))\n            if foreign > FOREIGN_MAX * len(Q) and ext[k] >= MIN_SPLIT:\n                cut = np.median(Q[:, k])\n                lo_ = Q[:, k] <= cut\n                if lo_.all() or not lo_.any():\n                    lo_ = Q[:, k] < cut\n                if lo_.any() and not lo_.all():\n                    stack += [Q[lo_], Q[~lo_]]\n                    n_split += 1\n                    continue\n            pieces.append((Q.min(0), Q.max(0)))\n        del Ps\n        for tmin_, tmax_ in pieces:\n            vmn, vmx = tmin_ - vs / 2, tmax_ + vs / 2\n            # a pocket inside a wall entity\'s own bounds (between the nested rings of mg_mario_party\'s breakable island, inside a\n            # breakable crate): only reachable once it breaks, when the volume around it covers it. A volume of its own there bakes its\n            # own dark cubemap, and on a water surface every such volume\'s edge shows in the reflection\n            if any((vmn >= np.asarray(b0, float) - 1).all() and (vmx <= np.asarray(b1, float) + 1).all() for b0, b1 in wboxes):\n                n_inside += 1\n                continue\n            mn, mx = vmn - PAD, vmx + PAD\n            for k in range(3):                       # a side meeting a wall entity stops at the wall\'s face\n                o1, o2 = [a for a in range(3) if a != k]\n                for b0, b1 in wboxes:\n                    ov = (max(0.0, min(mx[o1], b1[o1]) - max(mn[o1], b0[o1])) * max(0.0, min(mx[o2], b1[o2]) - max(mn[o2], b0[o2])))\n                    if ov <= 0: continue\n                    if vmx[k] - vs <= b0[k] < mx[k]:\n                        mx[k] = max(b0[k], vmx[k] - vs); n_snap += 1\n                    if mn[k] < b1[k] <= vmn[k] + vs:\n                        mn[k] = min(b1[k], vmn[k] + vs); n_snap += 1\n            o = (mn + mx) / 2\n            props = dict(PROPS, box_mins=\'%f %f %f\' % tuple(mn - o), box_maxs=\'%f %f %f\' % tuple(mx - o))\n            m.new_entity(\'env_combined_light_probe_volume\', o, props)\n            made.append((mn.copy(), mx.copy()))\n            n_vol += 1\n    # a water surface still crossed by more than one volume (several tiles, or a tile and a room\'s volume) shows each volume\'s edge as a\n    # step in its reflection and fog lighting: it gets a thin volume of its own around the surface, at a higher priority, so the whole\n    # surface takes its lighting and cubemap from one volume\n    n_wv = 0\n    if water_merge > 0:\n        for wb0, wb1 in waters:\n            top = wb1[2]\n            cross = [(a, b) for a, b in made if a[2] <= top <= b[2] and a[0] < wb1[0] and wb0[0] < b[0] and a[1] < wb1[1] and wb0[1] < b[1]]\n            if len(cross) < 2 or any(a[0] <= wb0[0] and a[1] <= wb0[1] and wb1[0] <= b[0] and wb1[1] <= b[1] for a, b in cross):\n                continue                         # one volume already holds the whole surface (smaller ones inside hulls etc. do no harm)\n            mn = np.array([wb0[0] - PAD, wb0[1] - PAD, top - min(max(wb1[2] - wb0[2], 16.0), 256.0)])\n            mx = np.array([wb1[0] + PAD, wb1[1] + PAD, top + 16.0])\n            o = (mn + mx) / 2\n            props = dict(PROPS, box_mins=\'%f %f %f\' % tuple(mn - o), box_maxs=\'%f %f %f\' % tuple(mx - o), indoor_outdoor_level=1)\n            m.new_entity(\'env_combined_light_probe_volume\', o, props)\n            n_vol += 1\n            n_wv += 1\n    c.log.append(\'probes: %s%d env_combined_light_probe_volume fitted to %d playable compartments (tiles up to %g units)%s\'\n                 % (\'replaced %d existing volumes with \' % len(existing) if existing else \'\', n_vol, len(regions), TILE,\n                    \'; %s count as walls: %d volume side(s) stop at their faces\' % (\'/\'.join(wall_classes), n_snap) if wall_classes else \'\')\n                 + (\'; %d pocket(s) inside a wall entity left to the volume around it\' % n_inside if n_inside else \'\')\n                 + (\'; %d box(es) cut where they reached into another compartment\' % n_split if n_split else \'\')\n                 + (\'; %d layer(s) holding a water surface kept as one volume across (no tile edges on the water)\' % n_merged if n_merged else \'\')\n                 + (\'; %d water surface(s) crossed by several volumes got one of their own (priority High)\' % n_wv if n_wv else \'\'))\n    c.todo.append(\'probes: after a full bake, check players / weapons are lit evenly; if a room looks off, check its probe volume covers it\')\n'
 _BUNDLED_VMAP_MODULES['splitfaces'] = '"""Split very large lit faces of a .vmap into tiles (development copy; pasted into rebuild_lighting.py).\n\nWhy: in CS2 a face is one lightmap chart, and a mesh (CMapMesh) gets one probe / cubemap for the whole mesh. A huge floor\ntherefore bakes blotchy and reflects the wrong place.  This cuts faces over `limit` square units on a world-aligned grid\n(`cell` units) and, optionally, gives every grid cell its own copy of the mesh.\n\nAll geometry is rebuilt from polygons: vertices are welded by position, every undirected edge gets two half-edges (the twin of\na boundary edge has face -1), and the corner data (texcoord / normal / tangent / vertex paint) is interpolated along cut edges.\nMeshes with subdivision data (importer displacements) and non-convex faces are left alone.\n"""\nimport numpy as np\n\nEPS = 0.01          # a point this close to a cut plane counts as on it\nWELD = 3            # vertex welding, decimals\n\n\n# ----------------------------------------------------------------------------------------------------------- reading\ndef _streams(m, node, part):\n    """-> {stream name: (element index, data list)} for meshData.<part>"""\n    md = m.g(node, b\'meshData\')\n    pd = m.g(md, part)\n    return {m.E[st][\'name\'].decode(): (st, m.g(st, b\'data\')) for st in (m.g(pd, b\'streams\') or [])}\n\n\ndef mesh_has_subdivision(m, node):\n    sd = m.g(m.g(node, b\'meshData\'), b\'subdivisionData\')\n    return bool(sd is not None and m.g(sd, b\'streams\'))\n\n\ndef mesh_read(m, node):\n    """-> (polys, materials).  poly = {\'attrs\': {faceData stream: value}, \'corners\': [{\'pos\': ndarray(3), \'fvd\': {stream: ndarray}}]}"""\n    md = m.g(node, b\'meshData\')\n    dest, nxt = m.g(md, b\'edgeVertexIndices\'), m.g(md, b\'edgeNextIndices\')\n    fe, fd = m.g(md, b\'faceEdgeIndices\'), m.g(md, b\'faceDataIndices\')\n    evd, vdi = m.g(md, b\'edgeVertexDataIndices\'), m.g(md, b\'vertexDataIndices\')\n    pos = _streams(m, node, b\'vertexData\')[\'position:0\'][1]\n    fvd = {k: v[1] for k, v in _streams(m, node, b\'faceVertexData\').items()}\n    fdat = {k: v[1] for k, v in _streams(m, node, b\'faceData\').items()}\n    polys = []\n    for f, h0 in enumerate(fe):\n        corners, h = [], h0\n        for _ in range(len(dest) + 1):\n            corners.append({\'pos\': np.array(pos[vdi[dest[h]]], float), \'vid\': dest[h],\n                            \'fvd\': {k: np.array(v[evd[h]], float) for k, v in fvd.items()}})\n            h = nxt[h]\n            if h == h0:\n                break\n        polys.append({\'attrs\': {k: v[fd[f]] for k, v in fdat.items()}, \'corners\': corners})\n    return polys, [x.decode(\'utf-8\', \'replace\') if isinstance(x, (bytes, bytearray)) else x for x in m.g(md, b\'materials\')]\n\n\n# ------------------------------------------------------------------------------------------------------------ geometry\ndef poly_area(corners):\n    # (plain floats: the same products and sums as np.cross per corner gave, without its per-call cost)\n    P = np.array([c[\'pos\'] for c in corners], float).tolist()\n    x0, y0, z0 = P[0] if P else (0.0, 0.0, 0.0)\n    n0 = n1 = n2 = 0.0\n    for i in range(1, len(P) - 1):\n        a, b = P[i], P[i + 1]\n        ax, ay, az = a[0] - x0, a[1] - y0, a[2] - z0\n        bx, by, bz = b[0] - x0, b[1] - y0, b[2] - z0\n        n0 += ay * bz - az * by\n        n1 += az * bx - ax * bz\n        n2 += ax * by - ay * bx\n    return float(np.linalg.norm(np.array([n0, n1, n2])) / 2)\n\n\ndef is_convex(corners, tol=1e-6):\n    P = np.array([c[\'pos\'] for c in corners])\n    n = np.zeros(3)\n    for i in range(1, len(P) - 1):\n        n += np.cross(P[i] - P[0], P[i + 1] - P[0])\n    ln = np.linalg.norm(n)\n    if ln < 1e-9:\n        return False\n    n /= ln\n    for i in range(len(P)):\n        c = np.dot(np.cross(P[(i + 1) % len(P)] - P[i], P[(i + 2) % len(P)] - P[(i + 1) % len(P)]), n)\n        if c < -tol * max(1.0, ln):\n            return False\n    return True\n\n\ndef _lerp(a, b, t):\n    out = {\'pos\': a[\'pos\'] + (b[\'pos\'] - a[\'pos\']) * t, \'fvd\': {}}\n    for k in a[\'fvd\']:\n        v = a[\'fvd\'][k] + (b[\'fvd\'][k] - a[\'fvd\'][k]) * t\n        if k.startswith(\'normal\'):\n            ln = np.linalg.norm(v)\n            if ln > 1e-9:\n                v = v / ln\n        out[\'fvd\'][k] = v\n    return out\n\n\ndef _edge_key(p, q):\n    a, b = tuple(np.round(p, WELD)), tuple(np.round(q, WELD))\n    return (a, b) if a <= b else (b, a)\n\n\ndef clip_poly(corners, axis, c):\n    """Cut a convex polygon with the plane  pos[axis] = c  -> (below, above) corner lists (either may be empty)."""\n    lo, hi = [], []\n    n = len(corners)\n    for i in range(n):\n        a, b = corners[i], corners[(i + 1) % n]\n        sa, sb = a[\'pos\'][axis] - c, b[\'pos\'][axis] - c\n        sa0, sb0 = abs(sa) < EPS, abs(sb) < EPS\n        if sa0:\n            lo.append(a)\n            hi.append(a)\n        elif sa < 0:\n            lo.append(a)\n        else:\n            hi.append(a)\n        if not sa0 and not sb0 and (sa < 0) != (sb < 0):\n            if tuple(np.round(a[\'pos\'], WELD)) <= tuple(np.round(b[\'pos\'], WELD)):\n                p = _lerp(a, b, sa / (sa - sb))\n            else:                                   # always interpolate from the same end, so both faces sharing the edge agree\n                p = _lerp(b, a, sb / (sb - sa))\n            p[\'pos\'][axis] = c                      # exactly on the plane, so both sides weld\n            lo.append(p)\n            hi.append(p)\n    return lo, hi\n\n\ndef _usable(corners):\n    return len(corners) >= 3 and poly_area(corners) > 1e-4\n\n\n# ----------------------------------------------------------------------------------------------------------- cutting\ndef cut_polys(polys, limit, cell, candidate, min_piece=None):\n    """Cut every candidate poly with area >= limit on the grid.  -> (new polys, cut count, skipped [(reason, area)])"""\n    min_piece = cell / 64.0 if min_piece is None else min_piece\n    plan, skipped = {}, []\n    for i, p in enumerate(polys):\n        if not candidate(p):\n            continue\n        area = poly_area(p[\'corners\'])\n        if area <= limit * 1.0001:                  # a tile of exactly cell x cell is fine\n            continue\n        if not is_convex(p[\'corners\']):\n            skipped.append((\'not convex\', area))\n            continue\n        P = np.array([c[\'pos\'] for c in p[\'corners\']])\n        planes = []\n        for axis in range(3):\n            lo, hi = P[:, axis].min(), P[:, axis].max()\n            if hi - lo <= cell:\n                continue\n            k = int(np.ceil((lo + EPS) / cell))\n            while k * cell < hi - EPS:\n                c = k * cell\n                if c - lo >= min_piece and hi - c >= min_piece:\n                    planes.append((axis, float(c)))\n                k += 1\n        if planes:\n            plan[i] = planes\n    # points where the planes cross the edges of cut faces: the neighbours across those edges need the same points\n    edge_pts = {}\n    for i, planes in plan.items():\n        cs = polys[i][\'corners\']\n        for j in range(len(cs)):\n            a, b = cs[j], cs[(j + 1) % len(cs)]\n            for axis, c in planes:\n                sa, sb = a[\'pos\'][axis] - c, b[\'pos\'][axis] - c\n                if abs(sa) >= EPS and abs(sb) >= EPS and (sa < 0) != (sb < 0):\n                    if tuple(np.round(a[\'pos\'], WELD)) <= tuple(np.round(b[\'pos\'], WELD)):\n                        p = a[\'pos\'] + (b[\'pos\'] - a[\'pos\']) * (sa / (sa - sb))\n                    else:\n                        p = b[\'pos\'] + (a[\'pos\'] - b[\'pos\']) * (sb / (sb - sa))\n                    p[axis] = c\n                    edge_pts.setdefault(_edge_key(a[\'pos\'], b[\'pos\']), {})[tuple(np.round(p, WELD))] = p\n    out, cut = [], 0\n    for i, p in enumerate(polys):\n        cs = p[\'corners\']\n        if edge_pts:\n            ncs = []\n            for j in range(len(cs)):\n                a, b = cs[j], cs[(j + 1) % len(cs)]\n                pts = edge_pts.get(_edge_key(a[\'pos\'], b[\'pos\']))\n                if pts:\n                    L = np.linalg.norm(b[\'pos\'] - a[\'pos\'])\n                    ts = sorted(((float(np.dot(q - a[\'pos\'], b[\'pos\'] - a[\'pos\']) / (L * L)), q) for q in pts.values()), key=lambda x: x[0])\n                    mids = [_lerp(a, b, t) for t, _ in ts]\n                    for mid, (_, q) in zip(mids, ts):\n                        mid[\'pos\'] = q.copy()\n                    ncs.extend(mids)\n                ncs.append(b)                       # corner j+1 (so the list starts at corner 1; rotated back below)\n            cs = ncs[-1:] + ncs[:-1]                # restore the original starting corner\n        if i in plan:\n            pieces = [cs]\n            for axis, c in plan[i]:\n                nxt = []\n                for pc in pieces:\n                    lo, hi = clip_poly(pc, axis, c)\n                    nxt += [x for x in (lo, hi) if _usable(x)]\n                pieces = nxt\n            for pc in pieces:\n                out.append({\'attrs\': p[\'attrs\'], \'corners\': pc, \'cut\': True})\n            cut += 1\n        else:\n            out.append({\'attrs\': p[\'attrs\'], \'corners\': cs})\n    return out, cut, skipped\n\n\n# ----------------------------------------------------------------------------------------------------------- writing\ndef mesh_write(m, node, polys, by_id=False):\n    """Rebuild the half-edge arrays and data streams of `node` from polygons.  Returns an error string or None (mesh untouched on error).\n    by_id=True: corners read from one mesh (mesh_read\'s \'vid\') keep their own vertices instead of being welded by position, so a subset of\n    a mesh whose separate brushes share positions (Valve\'s importer merges touching brushes into one mesh) can be written back."""\n    import dmx\n    md = m.g(node, b\'meshData\')\n    verts, vidx = [], {}\n\n    def vid(p, c=None):\n        k = (\'id\', c[\'vid\']) if (by_id and c is not None and \'vid\' in c) else tuple(np.round(p, WELD))\n        if k not in vidx:\n            vidx[k] = len(verts)\n            verts.append(p)\n        return vidx[k]\n\n    faces = []\n    for p in polys:\n        pairs = []\n        for c in p[\'corners\']:\n            k = vid(c[\'pos\'], c)\n            if pairs and pairs[-1][0] == k:\n                continue                            # two corners welded together: drop the repeat\n            pairs.append((k, c))\n        if len(pairs) > 1 and pairs[0][0] == pairs[-1][0]:\n            pairs.pop()\n        ids = [k for k, _ in pairs]\n        if len(ids) < 3 or len(set(ids)) != len(ids):\n            return \'degenerate or pinched face after welding\'\n        faces.append(({\'attrs\': p[\'attrs\'], \'corners\': [c for _, c in pairs]}, ids))\n    half = {}                                       # directed (origin, destination) -> half-edge index\n    dest, face_of, corner_of, edge_of, opp, nxt, fedge = [], [], [], [], [], [], []\n    for f, (p, ids) in enumerate(faces):\n        n = len(ids)\n        hs = []\n        for j in range(n):\n            u, v = ids[j - 1], ids[j]               # the half-edge into corner j runs from the previous corner to this one\n            h = half.get((u, v))\n            if h is None:                           # new edge: face side 2k, boundary twin 2k+1\n                k = len(dest) // 2\n                h = 2 * k\n                dest += [v, u]\n                face_of += [-1, -1]\n                corner_of += [None, None]\n                edge_of += [k, k]\n                opp += [h + 1, h]\n                nxt += [-1, -1]\n                half[(u, v)] = h\n                half[(v, u)] = h + 1\n            elif face_of[h] != -1:\n                return \'non-manifold edge (two faces use the same direction)\'\n            face_of[h] = f\n            corner_of[h] = (f, j)\n            hs.append(h)\n        for j in range(n):\n            nxt[hs[j]] = hs[(j + 1) % n]\n        fedge.append(hs[0])\n    H = len(dest)\n    # boundary loops: next boundary half-edge starts where this one ends\n    out_b = {}\n    for h in range(H):\n        if face_of[h] == -1:\n            origin = dest[opp[h]]\n            out_b.setdefault(origin, []).append(h)\n    for h in range(H):\n        if face_of[h] == -1:\n            lst = out_b.get(dest[h], [])\n            nxt[h] = lst.pop(0) if lst else opp[h]\n    nv = len(verts)\n    vedge = [-1] * nv\n    for h in range(H):\n        o = dest[opp[h]]\n        if vedge[o] == -1 or (face_of[h] != -1 and face_of[vedge[o]] == -1):\n            vedge[o] = h\n    if -1 in vedge:\n        return \'unused vertex\'\n    nf = len(faces)\n    # ---- write\n    def setv(el, name, val):\n        a = dmx.geta(m.E[el], name)\n        a[2] = val\n\n    setv(md, b\'vertexEdgeIndices\', vedge)\n    setv(md, b\'vertexDataIndices\', list(range(nv)))\n    setv(md, b\'edgeVertexIndices\', dest)\n    setv(md, b\'edgeOppositeIndices\', opp)\n    setv(md, b\'edgeNextIndices\', nxt)\n    setv(md, b\'edgeFaceIndices\', face_of)\n    setv(md, b\'edgeDataIndices\', edge_of)\n    setv(md, b\'edgeVertexDataIndices\', list(range(H)))\n    setv(md, b\'faceEdgeIndices\', fedge)\n    setv(md, b\'faceDataIndices\', list(range(nf)))\n    ne = H // 2\n\n    def resize(part, size, fill):\n        pd = m.g(md, part)\n        setv(pd, b\'size\', size)\n        for st in m.g(pd, b\'streams\') or []:\n            name = m.E[st][\'name\'].decode()\n            setv(st, b\'data\', fill(name))\n\n    resize(b\'vertexData\', nv, lambda name: [list(map(float, v)) for v in verts])\n    zero = {}\n    for k, (st, data) in _streams(m, node, b\'faceVertexData\').items():\n        zero[k] = [0.0] * len(data[0]) if data else [0.0]\n\n    def fvd_fill(name):\n        arr = [list(zero[name]) for _ in range(H)]\n        for h in range(H):\n            if corner_of[h] is not None:\n                f, j = corner_of[h]\n                arr[h] = [float(x) for x in faces[f][0][\'corners\'][j][\'fvd\'][name]]\n        return arr\n\n    # (zero template is taken from the old data before it is overwritten)\n    resize(b\'faceVertexData\', H, fvd_fill)\n    resize(b\'edgeData\', ne, lambda name: [0] * ne)\n    resize(b\'faceData\', nf, lambda name: [faces[f][0][\'attrs\'][name] for f in range(nf)])\n    sd = m.g(md, b\'subdivisionData\')\n    if sd is not None:\n        setv(sd, b\'subdivisionLevels\', [0] * H)\n    fix_bowtie_links(m, node)\n    return None\n\n\ndef fix_bowtie_links(m, node):\n    """Where separate fans of faces meet at one corner, the open edges through it must be linked fan to fan: each fan\'s incoming open\n    edge -> the NEXT fan\'s outgoing open edge (what Valve\'s importer writes). Linked back to its own fan\'s outgoing edge, the mesh crashes\n    Hammer on load (hammer.dll null write; mg_divine, mg_hellz). Only edgeNextIndices of those open edges change. -> links changed, -1 if odd"""\n    from dmx import geta\n    md = m.g(node, b\'meshData\')\n    if md is None:\n        return 0\n    dest, opp, face = m.g(md, b\'edgeVertexIndices\'), m.g(md, b\'edgeOppositeIndices\'), m.g(md, b\'edgeFaceIndices\')\n    na = geta(m.E[md], b\'edgeNextIndices\')\n    if not dest or na is None:\n        return 0\n    nxt = na[2]\n    H = len(dest)\n    inc = {}\n    for h in range(H):\n        if face[h] == -1:\n            inc.setdefault(dest[h], []).append(h)\n    if all(len(v) < 2 for v in inc.values()):\n        return 0\n    prev = [0] * H\n    for h in range(H):\n        prev[nxt[h]] = h\n    changed = 0\n    for v, hs in inc.items():\n        if len(hs) < 2:\n            continue\n        pairs = []\n        for h in hs:\n            x, own = opp[h], None\n            for _ in range(H):\n                if face[x] == -1:\n                    own = x\n                    break\n                x = opp[prev[x]]\n            if own is None:\n                return -1\n            pairs.append((h, own))\n        for i, (h, own) in enumerate(pairs):\n            want = pairs[(i + 1) % len(pairs)][1]\n            if nxt[h] != want:\n                nxt[h] = want\n                changed += 1\n    return changed\n\n\n# ----------------------------------------------------------------------------------------------------------- checking\ndef mesh_check(m, node):\n    """Structural check of the half-edge arrays.  -> list of problems (empty = fine)"""\n    md = m.g(node, b\'meshData\')\n    g = lambda k: m.g(md, k)\n    dest, opp, nxt, face = g(b\'edgeVertexIndices\'), g(b\'edgeOppositeIndices\'), g(b\'edgeNextIndices\'), g(b\'edgeFaceIndices\')\n    fe, vedge = g(b\'faceEdgeIndices\'), g(b\'vertexEdgeIndices\')\n    evd, edi = g(b\'edgeVertexDataIndices\'), g(b\'edgeDataIndices\')\n    bad = []\n    H = len(dest)\n    if not (len(opp) == len(nxt) == len(face) == len(evd) == len(edi) == H):\n        return [\'array lengths differ\']\n    if sorted(evd) != list(range(len(evd))):\n        bad.append(\'edgeVertexDataIndices is not a permutation\')\n    for h in range(H):\n        if opp[opp[h]] != h:\n            bad.append(\'opposite of opposite of %d\' % h)\n        if dest[opp[h]] == dest[h]:\n            bad.append(\'half-edge %d is a loop\' % h)\n        if dest[opp[nxt[h]]] != dest[h]:\n            bad.append(\'next of %d does not start where it ends\' % h)\n        if face[h] != -1 and face[nxt[h]] != face[h]:\n            bad.append(\'next of %d leaves the face\' % h)\n    for f, h0 in enumerate(fe):\n        h, seen = h0, 0\n        while True:\n            if face[h] != f:\n                bad.append(\'face %d loop has a foreign half-edge\' % f)\n                break\n            h = nxt[h]\n            seen += 1\n            if h == h0 or seen > H:\n                break\n        if seen > H:\n            bad.append(\'face %d loop does not close\' % f)\n    for v, h in enumerate(vedge):\n        if dest[opp[h]] != v:\n            bad.append(\'vertexEdge of %d does not start at it\' % v)\n    dm = m.g(m.g(node, b\'meshData\'), b\'vertexData\')\n    for st in m.g(dm, b\'streams\'):\n        if len(m.g(st, b\'data\')) != m.g(dm, b\'size\'):\n            bad.append(\'vertexData stream length\')\n    return bad[:10]\n\n\n# ----------------------------------------------------------------------------------------------------------- whole-map pass\ndef _identity_xform(m, node):\n    o = m.g(node, b\'origin\', [0, 0, 0]); a = m.g(node, b\'angles\', [0, 0, 0]); sc = m.g(node, b\'scales\', [1, 1, 1])\n    ok = all(abs(x) < 1e-4 for x in a) and all(abs(x - 1) < 1e-4 for x in sc)\n    return ok, np.array(o, dtype=float)\n\n\ndef split_large(m, limit, cell, mode, skip_mat, log):\n    """Cut every lit face over `limit` sq units on a world grid of `cell`.  mode \'faces\' keeps one mesh; \'meshes\' also moves the\n    pieces into one mesh per grid cell (a cubemap / probe is assigned per mesh).  -> dict of counts + list of skipped notes"""\n    res = dict(meshes=0, faces=0, pieces=0, new_meshes=0, skipped=[])\n    owner = {}\n\n    def walk(n, label, cls):\n        for c in m.children(n):\n            t = m.type(c)\n            if t == b\'CMapMesh\':\n                owner[c] = (n, label, cls)\n            elif t == b\'CMapEntity\':\n                walk(c, \'%s %s\' % (m.cls(c), m.name(c) or \'-\'), m.cls(c))\n            else:\n                walk(c, label, cls)\n    walk(m.world, \'world\', \'world\')\n    first_ent = {}      # (class, label) -> the first entity with them (found once: it was a scan of every entity for every mesh, most of this pass)\n    for e in m.entities():\n        c_ = m.cls(e)\n        first_ent.setdefault((c_, \'%s %s\' % (c_, m.name(e) or \'-\')), e)\n    for node, (parent, label, cls) in list(owner.items()):\n        if m.g(node, b\'meshData\') is None:\n            continue\n        if cls.startswith(\'func_water\') or cls.startswith(\'trigger_\'):\n            continue\n        ent0 = first_ent.get((cls, label)) if cls != \'world\' else None\n        if ent0 is not None and m.P(ent0, \'lightmapstatic\', \'1\') == \'0\':\n            continue\n        try:\n            polys, mats = mesh_read(m, node)\n        except Exception:\n            continue\n        cand = lambda p: not any(x in mats[p[\'attrs\'][\'materialindex:0\']] for x in skip_mat)\n        big = [p for p in polys if cand(p) and poly_area(p[\'corners\']) > limit * 1.0001]\n        if not big:\n            continue\n        if mesh_has_subdivision(m, node):\n            res[\'skipped\'].append(\'%s (mesh %d): %d large face(s) in a displacement / subdivision mesh, not touched\' % (label, node, len(big)))\n            continue\n        ok, org = _identity_xform(m, node)\n        if not ok:\n            res[\'skipped\'].append(\'%s (mesh %d): %d large face(s), mesh is rotated or scaled, not touched\' % (label, node, len(big)))\n            continue\n        for p in polys:\n            p[\'corners\'] = [{\'pos\': c[\'pos\'] + org, \'fvd\': c[\'fvd\']} for c in p[\'corners\']]\n        newp, cut, sk = cut_polys(polys, limit, cell, cand)\n        for kind, area in sk:\n            res[\'skipped\'].append(\'%s (mesh %d): face of %d sq units %s, not cut\' % (label, node, area, kind))\n        if not cut:\n            continue\n        for p in newp:                              # corner dicts can be shared between pieces, so copy rather than shift in place\n            p[\'corners\'] = [{\'pos\': c[\'pos\'] - org, \'fvd\': c[\'fvd\']} for c in p[\'corners\']]\n        groups = {}\n        rest = []\n        if mode == \'meshes\':\n            for p in newp:\n                if p.get(\'cut\'):\n                    ctr = np.mean([c[\'pos\'] for c in p[\'corners\']], axis=0) + org\n                    groups.setdefault(tuple(int(x) for x in np.floor(ctr / cell)), []).append(p)\n                else:\n                    rest.append(p)\n        else:\n            rest = newp\n        if len(groups) <= 1 and not rest:\n            groups = {}\n            rest = newp\n        if len(groups) > 0 and rest:\n            pass\n        # write the original mesh first; if it has nothing left, it takes the first group\n        keys = sorted(groups)\n        first = rest if rest else groups[keys.pop(0)] if groups else newp\n        err = mesh_write(m, node, first)\n        if err:\n            res[\'skipped\'].append(\'%s (mesh %d): %s, not touched\' % (label, node, err))\n            continue\n        made = []\n        failed = False\n        for k in keys:\n            nid = [m.next_node_id()]\n            new = m.import_subtree(m, node, {}, nid)\n            e = mesh_write(m, new, groups[k])\n            if e:\n                failed = True\n                res[\'skipped\'].append(\'%s (mesh %d): tile %s: %s\' % (label, node, k, e))\n                break\n            made.append(new)\n        if failed:                                  # put every piece back in the original mesh\n            mesh_write(m, node, newp)\n            continue\n        if made:\n            from dmx import geta\n            arr = geta(m.E[parent], b\'children\')\n            arr[2].extend(made)\n        res[\'meshes\'] += 1\n        res[\'faces\'] += cut\n        res[\'pieces\'] += sum(1 for p in newp if p.get(\'cut\'))\n        res[\'new_meshes\'] += len(made)\n        log.append(\'%s (mesh %d): cut %d large face(s) into %d pieces%s\' % (label, node, cut, sum(1 for p in newp if p.get(\'cut\')), \', %d new mesh(es)\' % len(made) if made else \'\'))\n    return res\n'
 
 # binary KV3 / compiled Source 2 resource decoder: skink52/cs2mapping projects/cs21.6/tools/kv3bin.py, unchanged (read by _cs2_model_box)
@@ -2292,7 +2755,8 @@ def set_physbox_buoyancy(vmap_paths):
                     for c in hit for x in (m.g(m.g(c, b"meshData"), b"materials") or [])]
             tools = bool(mats) and all("/tools" in x for x in mats)
             c2 = 2000.0 if tools else _cs2_surfaceprop_density(fl[2])
-            bsc = min(max(c2 / fl[1], 0.001), 1000.0) if c2 > 0 else 1.0
+            # (x 1000 / CS2's water: the lift CS:GO's 1000 kg/m^3 water gave it)
+            bsc = min(max(c2 / fl[1] * 1000.0 / CS2_WATER_KG_M3, 0.001), 1000.0) if c2 > 0 else 1.0
             bs, fd = "%.4g" % bsc, "%.4g" % _fluid_drag_scale(got[1], fl[0], fl[1], bsc)
             for k_, v_ in (("buoyancyscale", bs), ("fluiddragscale", fd)):
                 if _ci_setp(m, e, k_, v_):
@@ -2341,7 +2805,7 @@ def set_prop_buoyancy(vmap_paths):
             sp, d1, d2 = memo[mdl]
             if d2 <= 0 or abs(d2 / d1 - 1) <= 0.02:
                 continue
-            bs = "%.4g" % min(max(d2 / d1, 0.001), 1000.0)
+            bs = "%.4g" % min(max(d2 / d1 * 1000.0 / CS2_WATER_KG_M3, 0.001), 1000.0)
             if _ci_setp(m, e, "buoyancyscale", bs):
                 changed = True
                 total += 1
@@ -2647,6 +3111,17 @@ def _cs2_surfaceprop_density(name):
     return float(_CS2_SURFACEPROP_DENSITY.get((name or "default").strip().lower(), 2000.0))
 
 
+# CS2's func_water floats physics objects itself. CFuncWater holds a CBuoyancyHelper like trigger_buoyancy's (server.dll: its
+# constructor 0x1809899b0 sets the helper's fluid density to 1; its spawn 0x18098b090 sets the helper up with the same call as
+# CTriggerBuoyancy's 0x18098b2e0; its StartTouch 0x180993a10 adds the touching body with the same call as the trigger's 0x180991440).
+# vphysics2's routine works with fluid density / 64 kg per cubic inch, so that water weighs 953.5 kg/m^3, not Source's 1000.
+# Until 2026-12-08 this script put a trigger_buoyancy (density 1.0488) over every func_water as well, taking func_water for a
+# model entity that floats nothing: everything in water was lifted twice (and dragged twice). mg_piratewars' cannon balls
+# (2000 kg/m^3: lift 0.48 + 0.5 of their weight) hung in the water instead of sinking as in CS:GO.
+CS2_WATER_DENSITY = 1.0                # func_water's fluid density, in the buoyancy routine's unit
+CS2_WATER_KG_M3 = CS2_WATER_DENSITY / 64.0 / 0.0254 ** 3   # 953.5
+
+
 def _fluid_drag_scale(size, vol, dens, bscale=1.0):
     """PHYSBOX_BUOYANCY: CS:GO's water drag / CS2's on a box of this size (units), solid volume (cubic units) and surfaceprop density
     (kg/m^3), sliding along its longer horizontal side at its floating depth. See the setting for the two formulas."""
@@ -2654,7 +3129,7 @@ def _fluid_drag_scale(size, vol, dens, bscale=1.0):
     f = min(1.0, dens / 1000.0)                                  # the part under water (both games)
     front, along = w * h * f, ln * w + 2.0 * ln * h * f
     csgo = 0.5 * (1000.0 * 0.0254 ** 3) * (0.01 * front + 0.05 * (front + 0.5 * along))
-    cs2 = WATER_BUOYANCY_DENSITY / 64.0 * (w * h) * f * bscale + WATER_BUOYANCY_DENSITY / 160.0 * (f * vol) ** (2.0 / 3.0)
+    cs2 = CS2_WATER_DENSITY / 64.0 * (w * h) * f * bscale + CS2_WATER_DENSITY / 160.0 * (f * vol) ** (2.0 / 3.0)
     return min(max(csgo / cs2, 0.001), 10.0) if cs2 > 0 else 1.0
 
 
@@ -3081,61 +3556,48 @@ def swap_weapon_props(vmap_paths, backup_dir, vmf_of=None):
     return out
 
 
-# func_physbox spawnflag -> prop_physics spawnflag (Source SDK 2013 SF_PHYSBOX_* / SF_BREAK_* -> SF_PHYSPROP_*)
-_PB_TO_PROP_FLAGS = {0x1000: 1, 0x400: 2, 0x4000: 4, 0x8000: 8, 0x2: 16, 0x4: 32, 0x20000: 64, 0x40000: 128, 0x80000: 256, 0x2000: 512,
-                     0x800000: 1024, 0x100000: 0x100000}
-_PB_FLAG_LOST = {0x1: "Only break on trigger", 0x10000: "Use preferred carry angles", 0x200000: "Physgun is NOT allowed to pick this up",
-                 0x400000: "Physgun is NOT allowed to punt this object", 0x200: "Break immediately on physics", 0x800: "No bullet penetration"}
-_PB_KEEP_KEYS = ("targetname", "parentname", "health", "ExplodeDamage", "ExplodeRadius", "explodemagnitude", "damagetoenablemotion",
-                 "forcetoenablemotion", "rendercolor", "renderamt", "rendermode", "renderfx", "disableshadows", "disablereceiveshadows",
-                 "fademindist", "fademaxdist", "fadescale", "damagefilter", "PerformanceMode", "minhealthdmg", "nodamageforces",
-                 "ExploitableByPlayer", "Damagetype", "preferredcarryangles")
+_PROP_NAME_TAIL_MASS_RE = re.compile(r"__pm(\d+(?:p\d+)?)(?:_s\d+x\d+(?:om?\d+xm?\d+)?|_w\d+x\d+x\d+a?)?$", re.I)   # <name>__pm<kg, p for the point>[_<footprint or weight tag>]
 
 
-def _pb_smd(tris):
-    """[(material, [(pos, normal, uv)] x3)] -> SMD text (ModelDoc turns SMD 90 degrees about z: written as (y, -x, z))"""
-    lines = ["version 1", "nodes", '0 "root" -1', "end", "skeleton", "time 0", "0 0 0 0 0 0 0", "end", "triangles"]
-    for mat, vs in tris:
-        lines.append(mat)
-        for p_, n_, uv in vs:
-            lines.append("0 %.4f %.4f %.4f %.5f %.5f %.5f %.6f %.6f" % (p_[1], -p_[0], p_[2], n_[1], -n_[0], n_[2], uv[0], 1.0 - uv[1]))
-    lines.append("end")
-    return "\n".join(lines) + "\n"
+def _name_mass(name):
+    """The mass a name carries for push_mass.js: push_<kg>_[<tag>_]<name>, or <name>__pm<kg>[_<tag>] (written where something in the
+    map picks the entity by the start of its name) -> kg, or None"""
+    mm = _PROP_NAME_HAS_MASS_RE.match(name or "")
+    if mm:
+        return float(mm.group(1))
+    mm = _PROP_NAME_TAIL_MASS_RE.search(name or "")
+    return float(mm.group(1).replace("p", ".").replace("P", ".")) if mm else None
 
 
-def _pb_vmdl(rel_dir, stem, remaps, hulls, surface):
-    """modeldoc text for a physics prop made from brushwork: one render mesh (none without remaps: nothing drawn), one hull per brush"""
-    rm = "".join(f'\t\t\t\t\t\t\t{{\n\t\t\t\t\t\t\t\tfrom = "{a}"\n\t\t\t\t\t\t\t\tto = "{b}"\n\t\t\t\t\t\t\t}},\n' for a, b in remaps)
-    hs = "".join(
-        '\t\t\t\t\t{\n\t\t\t\t\t\t_class = "PhysicsHullFile"\n\t\t\t\t\t\tname = "%s"\n\t\t\t\t\t\tparent_bone = ""\n\t\t\t\t\t\tsurface_prop = "%s"\n'
-        '\t\t\t\t\t\tcollision_prop = "default"\n\t\t\t\t\t\ttool_material = ""\n\t\t\t\t\t\trecenter_on_parent_bone = false\n'
-        '\t\t\t\t\t\toffset_origin = [ 0.0, 0.0, 0.0 ]\n\t\t\t\t\t\toffset_angles = [ 0.0, 0.0, 0.0 ]\n\t\t\t\t\t\tfilename = "%s/%s.smd"\n'
-        '\t\t\t\t\t\timport_scale = 1.0\n\t\t\t\t\t\tfaceMergeAngle = 0.0\n\t\t\t\t\t\tmaxHullVertices = 0\n\t\t\t\t\t\timport_mode = "SingleHull"\n'
-        '\t\t\t\t\t\tsmall_element_threshold = 0.0\n\t\t\t\t\t\tthin_element_threshold = 0.0\n\t\t\t\t\t\toptimization_algorithm = "QEM"\n'
-        '\t\t\t\t\t\tdisable_region_svm = false\n\t\t\t\t\t\timport_filter =\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\texclude_by_default = false\n'
-        '\t\t\t\t\t\t\texception_list = [  ]\n\t\t\t\t\t\t}\n\t\t\t\t\t},\n' % (h, surface, rel_dir, h) for h in hulls)
-    return ("<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:modeldoc41:version{12fc9d44-453a-4ae4-b4d9-7e2ac0bbd4e0} -->\n"
-            "{\n\trootNode =\n\t{\n\t\t_class = \"RootNode\"\n\t\tchildren =\n\t\t[\n"
-            "\t\t\t{\n\t\t\t\t_class = \"MaterialGroupList\"\n\t\t\t\tchildren =\n\t\t\t\t[\n\t\t\t\t\t{\n\t\t\t\t\t\t_class = \"DefaultMaterialGroup\"\n"
-            f"\t\t\t\t\t\tremaps =\n\t\t\t\t\t\t[\n{rm}\t\t\t\t\t\t]\n\t\t\t\t\t\tuse_global_default = false\n\t\t\t\t\t\tglobal_default_material = \"\"\n"
-            "\t\t\t\t\t},\n\t\t\t\t]\n\t\t\t},\n"
-            + ("\t\t\t{\n\t\t\t\t_class = \"RenderMeshList\"\n\t\t\t\tchildren =\n\t\t\t\t[\n"
-               f"\t\t\t\t\t{{\n\t\t\t\t\t\t_class = \"RenderMeshFile\"\n\t\t\t\t\t\tname = \"{stem}\"\n\t\t\t\t\t\tfilename = \"{rel_dir}/{stem}.smd\"\n"
-               "\t\t\t\t\t\timport_scale = 1.0\n\t\t\t\t\t\timport_filter =\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\texclude_by_default = false\n"
-               "\t\t\t\t\t\t\texception_list = [  ]\n\t\t\t\t\t\t}\n\t\t\t\t\t},\n\t\t\t\t]\n\t\t\t},\n" if remaps else "")
-            + 
-            f"\t\t\t{{\n\t\t\t\t_class = \"PhysicsShapeList\"\n\t\t\t\tchildren =\n\t\t\t\t[\n{hs}\t\t\t\t]\n"
-            "\t\t\t\tleave_body_collision_unmodified = false\n\t\t\t\tbody_order = \"default\"\n\t\t\t},\n"
-            "\t\t]\n\t\tmodel_archetype = \"physics_prop_model\"\n\t\tprimary_associated_entity = \"prop_physics_multiplayer\"\n"
-            "\t\tdocument_sub_type = \"ModelDocSubType_None\"\n\t}\n}\n")
+def _name_without_mass(name):
+    """the name without what _name_mass reads"""
+    return _PROP_NAME_TAIL_MASS_RE.sub("", _PROP_NAME_HAS_MASS_RE.sub("", name or ""))
 
 
-def physbox_multiplayer_to_props(vmap_paths, export_dir: Path):
-    """PHYSBOX_MULTIPLAYER_TO_PROP: see the setting. Rerun-safe (a converted one is a prop_physics_multiplayer). -> log lines"""
-    import hashlib
-    import numpy as np
-    out, total, built = [], 0, {}
-    gd = _game_dir(export_dir)
+def _name_with_mass(old, tag, extra, at_end):
+    """old + the mass tag (and the footprint / weight tag extra) for push_mass.js, in front or at the end of the name"""
+    if at_end:
+        return f"{old}__pm{tag.replace('.', 'p')}{'_' + extra if extra else ''}"
+    return f"{PROP_MASS_PREFIX}{tag}_{extra + '_' if extra else ''}{old}"
+
+
+def _fnum(v, default=0.0):
+    """a key's value as a number (default when it is none)"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _pushaway_physbox(m, e):
+    """a func_physbox_multiplayer, or the func_physbox PHYSBOX_MULTIPLAYER made of one"""
+    return m.cls(e) == "func_physbox_multiplayer" or (m.cls(e) == "func_physbox" and (m.P(e, "csgo_class", "") or "").lower() == "func_physbox_multiplayer")
+
+
+def physbox_multiplayer_to_physbox(vmap_paths):
+    """PHYSBOX_MULTIPLAYER: see the setting. Rerun-safe (a converted one is a func_physbox, its filter a filter_activator_context). -> log lines"""
+    out, total = [], 0
+    ctx = PHYSBOX_MULTIPLAYER_CONTEXT
     for vp in vmap_paths:
         vn = os.path.basename(str(vp))
         try:
@@ -3144,132 +3606,39 @@ def physbox_multiplayer_to_props(vmap_paths, export_dir: Path):
             out.append(f"# {vn}: cannot read ({ex})")
             continue
         boxes = m.by_class("func_physbox_multiplayer")
-        if not boxes:
+        filters = [f_ for f_ in m.by_class("filter_activator_class") if (m.P(f_, "filterclass", "") or "").strip().lower() == "func_physbox_multiplayer"]
+        if not boxes and not filters:
             _keep_map(m, vp)
             continue
-        fam = _map_family(vp).lower()
-        rows, changed = [], False
+        rows = []
         for e in boxes:
-            who = f"func_physbox_multiplayer {m.name(e) or '(unnamed)'} at {' '.join(str(round(x)) for x in m.origin(e))}"
-            o = np.array(m.origin(e), float)
-            meshes = [c for c in m.children(e) if m.type(c) == b"CMapMesh"]
-            tris, hulls_pts, area_sp = [], [], collections.Counter()
-            for c in meshes:
-                md = m.g(c, b"meshData")
-                tc = next((m.g(st, b"data") for st in m.g(m.g(md, b"faceVertexData"), b"streams") or [] if m.E[st]["name"].startswith(b"texcoord")), None)
-                pts_all = []
-                for _f, pts, fvd, mat in _mesh_faces_world(m, c):
-                    P = np.array(pts, float) - o
-                    pts_all += P.tolist()
-                    if len(P) < 3:
-                        continue
-                    nrm = np.zeros(3)
-                    for i in range(len(P)):
-                        nrm += np.cross(P[i], P[(i + 1) % len(P)])
-                    ar = float(np.linalg.norm(nrm)) / 2
-                    if ar < 1e-6:
-                        continue
-                    nrm /= (2 * ar)
-                    ml = mat.lower()
-                    if ml.startswith("materials/tools/"):
-                        continue                         # nodraw / clip faces: part of the hull, not drawn
-                    sp_ = ""
-                    vmt = find_in_source1(ml[:-len(".vmat")] + ".vmt")[0] if ml.endswith(".vmat") else None
-                    if vmt:
-                        try:
-                            sp_ = (parse_vmt(Path(vmt)).get("surfaceprop") or "").lower()
-                        except Exception:
-                            sp_ = ""
-                    area_sp[sp_ or "default"] += ar
-                    uvs = [tc[k] if tc is not None and 0 <= k < len(tc) else [0.0, 0.0] for k in fvd]
-                    for i in range(1, len(P) - 1):
-                        tris.append((ml, [(P[0], nrm, uvs[0]), (P[i], nrm, uvs[i]), (P[i + 1], nrm, uvs[i + 1])]))
-                if len(pts_all) >= 4:
-                    hulls_pts.append(np.array(pts_all))
-            if not hulls_pts:
-                rows.append(f"SKIPPED\t{who}\tno brush to make a model from: left as it was")
-                continue
-            mats = sorted({t[0] for t in tris})
-            alias = {mt: f"pb_m{i}.vmat" for i, mt in enumerate(mats)}
-            surf = area_sp.most_common(1)[0][0] if area_sp else "default"     # all tool faces (an invisible carrier): collision only
-            smd = _pb_smd([(alias[mt], vs) for mt, vs in tris])
-            hull_txt = []
-            from scipy.spatial import ConvexHull
-            for k, H in enumerate(hulls_pts):
-                try:
-                    h = ConvexHull(H)
-                except Exception:
-                    continue
-                ht = []
-                for sx, eq in zip(h.simplices, h.equations):
-                    a_, b_, c_ = H[sx]
-                    if np.dot(np.cross(b_ - a_, c_ - a_), eq[:3]) < 0:
-                        sx = sx[::-1]
-                    ht.append(("phys", [(H[i], eq[:3], (0.0, 0.0)) for i in sx]))
-                hull_txt.append(_pb_smd(ht))
-            key = hashlib.sha1((smd + "|".join(hull_txt) + surf + "|".join(mats)).encode()).hexdigest()[:12]
-            stem = f"pb_{key}"
-            rel_dir = f"models/{fam}/physbox"
-            vmdl_rel = f"{rel_dir}/{stem}.vmdl"
-            if key not in built:
-                d_ = Path(export_dir) / rel_dir
-                d_.mkdir(parents=True, exist_ok=True)
-                files = {f"{stem}.smd": smd} if tris else {}
-                files.update({f"{stem}_hull{k}.smd": t for k, t in enumerate(hull_txt)})
-                files[f"{stem}.vmdl"] = _pb_vmdl(rel_dir, stem, [(alias[mt], mt) for mt in mats],
-                                                 [f"{stem}_hull{k}" for k in range(len(hull_txt))], surf)
-                fresh = True
-                for fn, txt in files.items():
-                    f_ = d_ / fn
-                    if not (f_.is_file() and f_.read_text(encoding="utf-8") == txt):
-                        f_.write_text(txt, encoding="utf-8", newline="\n")
-                        fresh = False
-                cbuilt = gd / (vmdl_rel + "_c") if gd else None
-                if fresh and cbuilt and cbuilt.is_file():
-                    built[key] = (True, "unchanged")
-                else:
-                    built[key] = _rc_compile_file(d_ / f"{stem}.vmdl")
-            ok, msg = built[key]
-            # the entity: prop_physics_multiplayer with the model, its brushwork gone
-            try:
-                sf = int(float(m.P(e, "spawnflags", "0") or 0))
-            except ValueError:
-                sf = 0
-            nsf = 0
-            for b_, t_ in _PB_TO_PROP_FLAGS.items():
-                if sf & b_:
-                    nsf |= t_
-            lost = [n_ for b_, n_ in _PB_FLAG_LOST.items() if sf & b_]
-            keep = {k_: m.P(e, k_) for k_ in _PB_KEEP_KEYS if m.P(e, k_) not in (None, "")}
-            pe = m.props(e)
-            dmx_ = _bundled_vmapedit()[1]
-            pe["attrs"] = [a for a in pe["attrs"] if a[0] == b"classname"]
-            m.setp(e, "classname", "prop_physics_multiplayer")
-            for k_, v_ in keep.items():
-                m.setp(e, k_, v_)
-            m.setp(e, "model", vmdl_rel)
-            m.setp(e, "spawnflags", str(nsf))
+            m.setp(e, "classname", "func_physbox")
             m.setp(e, "csgo_class", "func_physbox_multiplayer")
-            ch = dmx_.geta(m.E[e], b"children")
-            ch[2] = [x for x in ch[2] if m.type(x) != b"CMapMesh"]
-            changed = True
+            m.setp(e, "collisionGroup", "pushaway")
+            m.setp(e, "interactsAs", "pushaway")
+            rc = [x.strip() for x in (m.P(e, "ResponseContext", "") or "").split(",") if x.strip()]
+            if not any(x.split(":")[0].strip().lower() == ctx.lower() for x in rc):
+                rc.append(f"{ctx}:1")
+            m.setp(e, "ResponseContext", ",".join(rc))
             total += 1
-            rows.append(f"{'PROP' if ok else 'PROP_MODEL_FAILED'}\t{who}\t-> prop_physics_multiplayer {vmdl_rel} ({len(tris)} triangles, {len(hull_txt)} hull(s), "
-                        f"surfaceprop {surf}; spawnflags {sf} -> {nsf}"
-                        + (f"; not carried over: {', '.join(lost)}" if lost else "") + f"); model: {msg}")
-        if changed:
-            try:
-                bak = _save_map(m, vp, "physbox_props")
-            except OSError as ex:
-                out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
-                continue
-            print(f"  [PHYSBOX PROPS] {vn}: {sum(1 for r in rows if r.startswith('PROP'))} func_physbox_multiplayer -> prop_physics_multiplayer; "
-                  f"original saved as {os.path.basename(bak)}")
-        else:
-            _keep_map(m, vp)
+            rows.append(f"PHYSBOX\tfunc_physbox_multiplayer {m.name(e) or '(unnamed)'} at {' '.join(str(round(x)) for x in m.origin(e))}\t-> func_physbox, "
+                        f"collisionGroup pushaway, interactsAs pushaway, ResponseContext {','.join(rc)}")
+        for f_ in filters:
+            m.setp(f_, "classname", "filter_activator_context")
+            m.setp(f_, "csgo_class", "filter_activator_class")
+            m.setp(f_, "ResponseContext", ctx)
+            rows.append(f"FILTER\tfilter_activator_class {m.name(f_) or '(unnamed)'} (filterclass func_physbox_multiplayer)\t-> filter_activator_context, "
+                        f"ResponseContext {ctx}" + ("" if boxes or any(_pushaway_physbox(m, x) for x in m.entities()) else
+                                                    "; CHECK: the map has no func_physbox_multiplayer for it to pass"))
+        try:
+            bak = _save_map(m, vp, "physbox_multiplayer")
+        except OSError as ex:
+            out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
+            continue
+        print(f"  [PHYSBOX MULTIPLAYER] {vn}: {len(boxes)} func_physbox_multiplayer -> func_physbox in the pushaway collision group"
+              + (f", {len(filters)} class filter(s) -> context filter(s)" if filters else "") + f"; original saved as {os.path.basename(bak)}")
         out += [f"# {vn}"] + rows
-    out.insert(0, f"# func_physbox_multiplayer -> prop_physics_multiplayer with a model of its brushwork: {total}, {len(built)} model(s)"
-                  + (f", {sum(1 for v in built.values() if not v[0])} failed to compile" if any(not v[0] for v in built.values()) else ""))
+    out.insert(0, f"# func_physbox_multiplayer -> func_physbox in the pushaway collision group: {total}")
     return out
 
 
@@ -3278,7 +3647,7 @@ def set_physbox_masses(vmap_paths):
     off. Every physbox is sent SetMass <mass> whenever it is created (CS2's func_breakable input; tested on mg6_balle, and a point_template's new
     copy starts at CS2's mass again, also tested):
       - in the map: physbox_mass_auto (a logic_auto) OnMapSpawn and OnMultiNewRound -> <name> SetMass <mass>
-      - spawned by a point_template: its OnEntitySpawned -> <name> SetMass <mass> (<name>&* when the template renames its copies), and the same
+      - spawned by a point_template: its OnEntitySpawned -> <name> SetMass <mass> (<name>_* when the template renames its copies: CS2 names them <name>_<n>), and the same
         from every env_entity_maker using that template
     The mass is the one in the name (push_<kg>_, PHYSBOX_MASS_RENAME) or _physbox_mass. An unnamed physbox outside a template is named
     physbox_mass_<n>; same-named physboxes of different mass are listed, not set. Rerun-safe. -> log lines"""
@@ -3324,10 +3693,8 @@ def set_physbox_masses(vmap_paths):
         unnamed = []
         for e in boxes:
             nm = m.name(e)
-            mm = _PROP_NAME_HAS_MASS_RE.match(nm or "")
-            if mm:
-                kg = float(mm.group(1))
-            else:
+            kg = _name_mass(nm)
+            if kg is None:
                 try:
                     got = _physbox_mass(m, e)
                 except Exception:
@@ -3364,7 +3731,7 @@ def set_physbox_masses(vmap_paths):
             in_t = tmpl.get(nl, [])
             if in_t:
                 for x, keep in in_t:
-                    tg = nm if keep else nm + "&*"
+                    tg = nm if keep else nm + "_*"   # CS2 names a template's copies <name>_<n> (seen in game), not CS:GO's <name>&000<n>
                     add(x, "OnEntitySpawned", tg, "SetMass", prm)
                     for mk in makers.get(m.name(x).lower(), []) if m.name(x) else []:
                         add(mk, "OnEntitySpawned", tg, "SetMass", prm)
@@ -3418,7 +3785,10 @@ def rename_props_by_mass(vmap_paths, backup_dir, in_place=True):
             out.append(f"# {vn}: cannot read ({ex})")
             continue
         ents = m.entities()
-        props = [e for e in ents if m.cls(e) in PROP_MASS_CLASSES or (PHYSBOX_MASS_RENAME and m.cls(e) in PHYSBOX_MASS_CLASSES)]
+        # (what was a func_physbox_multiplayer, PHYSBOX_MULTIPLAYER, is not renamed: CS:GO's players did not collide with it, so
+        # push_mass.js has nothing to do with it; its mass is sent by SetMass, PHYSBOX_SET_MASS)
+        props = [e for e in ents if m.cls(e) in PROP_MASS_CLASSES or (PHYSBOX_MASS_RENAME and m.cls(e) in PHYSBOX_MASS_CLASSES
+                                                                      and not (PHYSBOX_MULTIPLAYER and _pushaway_physbox(m, e)))]
         if not props:
             _keep_map(m, vp)
             continue
@@ -3445,8 +3815,24 @@ def rename_props_by_mass(vmap_paths, backup_dir, in_place=True):
                     tgt = re.sub(r"&\d+$", "", (dmx.get(c, b"targetName") or b"").decode("utf-8", "replace").lower())
                     if _ENABLE_MOTION_RE.fullmatch((dmx.get(c, b"inputName") or b"").decode("utf-8", "replace").lower()) and tgt and "*" not in tgt and not tgt.startswith("!"):
                         en_conns.setdefault(tgt, []).append((e, c))
+        # a keyvalue that picks entities by the start of their name (a filter_activator_name's filtername "pw_cannon1*") cannot follow
+        # a prefix: mg_piratewars' CT cannons push only what pw_ct_bomb_filter lets through, and their balls, renamed
+        # push_<mass>_..., fell out of the barrels unpushed (in game 2026-12-08). Outputs aimed at a pattern are sent to each new name
+        # instead (below); a keyvalue holds one pattern, so what it picks gets its mass at the END of its name, where the pattern
+        # still fits: <name>__pm<mass>[_<footprint or weight tag>] (push_mass.js v28 and trigger_push.js read that form too).
+        name_pats = []
+        for e2 in ents:
+            for a_ in m.props(e2)["attrs"]:
+                k_ = a_[0].decode("utf-8", "replace")
+                v_ = m.P(e2, k_)
+                if isinstance(v_, str) and len(v_) > 1 and v_.endswith("*") and "*" not in v_[:-1] and " " not in v_ and k_.lower() != "classname":
+                    name_pats.append((f"{m.cls(e2)} {m.name(e2) or '(unnamed)'}", k_, v_))
         for e in props:
             old, model, cls = m.name(e), m.P(e, "model", ""), m.cls(e)
+            pat_ = next((x for x in name_pats if old and old.lower().startswith(x[2][:-1].lower())), None)
+            if pat_ and _name_mass(old) is not None:
+                pat_ = None
+            pnote = f"\tmass at the end of the name: {pat_[0]} has {pat_[1]} = {pat_[2]}" if pat_ else ""
             if cls in PHYSBOX_MASS_CLASSES:
                 who = old or "(unnamed)"
                 try:
@@ -3470,7 +3856,7 @@ def rename_props_by_mass(vmap_paths, backup_dir, in_place=True):
                         summary["static"] += 1
                         rows.append(f"STATIC\t{cls}\t{who}\tMotion Disabled and nothing in the map or scripts can EnableMotion it, not renamed")
                         continue
-                if PROP_MASS_KEEP_EXISTING and _PROP_NAME_HAS_MASS_RE.match(old):
+                if PROP_MASS_KEEP_EXISTING and _name_mass(old) is not None:
                     summary["kept"] += 1
                     rows.append(f"KEPT\t{cls}\t{old}\t(name already carries a mass)")
                     continue
@@ -3508,7 +3894,8 @@ def rename_props_by_mass(vmap_paths, backup_dir, in_place=True):
                 tag = _fmt_mass(mass)
                 if not wt and PROP_MASS_SIZE_TAG:    # its footprint, for how easily a push turns it (push_mass.js)
                     wt = "s%dx%d" % tuple(max(1, int(round(x))) for x in size[:2])
-                new = f"{PROP_MASS_PREFIX}{tag}_{wt + '_' if wt else ''}{old or 'physbox'}"
+                new = _name_with_mass(old or "physbox", tag, wt, bool(pat_))
+                note += pnote
                 renamed[e] = (old, new)
                 if old:
                     lst = mapping.setdefault(ol, [])
@@ -3552,7 +3939,7 @@ def rename_props_by_mass(vmap_paths, backup_dir, in_place=True):
                         mx = _motion_index(m, ents, dmx, vp)
                     if _prop_motion_notes(mx, old, cls)[1]:
                         note = "\t(a DisableMotion output can freeze it later)"
-            if PROP_MASS_KEEP_EXISTING and _PROP_NAME_HAS_MASS_RE.match(old):
+            if PROP_MASS_KEEP_EXISTING and _name_mass(old) is not None:
                 summary["kept"] += 1
                 kept_n[(cls, old, tag or "unknown", model)] = kept_n.get((cls, old, tag or "unknown", model), 0) + 1
                 continue
@@ -3581,7 +3968,8 @@ def rename_props_by_mass(vmap_paths, backup_dir, in_place=True):
                 if max(abs(x) for x in _off) >= 2:    # the model's origin is not in the middle of it: where the middle is (m = minus)
                     _st += "o" + "x".join(("m" if x < 0 else "") + str(abs(x)) for x in _off)
                 _st += "_"
-            new = f"{PROP_MASS_PREFIX}{tag}_{_st}{old or 'prop'}"
+            new = _name_with_mass(old or "prop", tag, _st.rstrip("_"), bool(pat_))
+            note += pnote
             renamed[e] = (old, new)
             if old:
                 lst = mapping.setdefault(old.lower(), [])
@@ -3589,7 +3977,7 @@ def rename_props_by_mass(vmap_paths, backup_dir, in_place=True):
                     lst.append(new)
             rows.append(f"RENAME\t{cls}\t{old or '(unnamed)'}\t-> {new}\t{model}\tmass {tag}{note}")
         rows += [f"KEPT\t{cls}\t{old}\tx{n_}\t(name already carries a mass; model mass {tg})\t{model}" for (cls, old, tg, model), n_ in sorted(kept_n.items())]
-        if not renamed and pm_script is None and PROP_MASS_ADD_SCRIPT and any(_PROP_NAME_HAS_MASS_RE.match(m.name(e) or "") for e in ents):
+        if not renamed and pm_script is None and PROP_MASS_ADD_SCRIPT and any(_name_mass(m.name(e)) is not None for e in ents):
             m.new_entity("point_script", [0, 0, 0], {"targetname": "push_mass", "cs_script": f"{MAP_SCRIPTS_DIR}/push_mass.vjs"})
             out.append(f"# {vn}: no new names, but entities already named push_<mass>_: point_script push_mass added (cs_script {MAP_SCRIPTS_DIR}/push_mass.vjs)")
             out += rows
@@ -3778,10 +4166,10 @@ def _sky_region(m):
         if m.type(n) != b"CMapMesh":
             continue
         md = m.g(n, b"meshData")
-        if md is None or not any(b"skybox" in x.lower() for x in m.g(md, b"materials") or []):
+        if md is None or not any(b"skybox" in x.lower() or _is_sky_vmat(x) for x in m.g(md, b"materials") or []):
             continue
         for _f, P, _k, mt in _mesh_faces_world(m, n):
-            if "skybox" in mt.lower() and P:
+            if ("skybox" in mt.lower() or _is_sky_vmat(mt)) and P:
                 boxes.append(([min(q[i] for q in P) for i in range(3)], [max(q[i] for q in P) for i in range(3)]))
     idx = list(range(len(boxes)))
 
@@ -4102,7 +4490,8 @@ def _cs2_water_vmat_text(mat, flat, flat_below, textures=None, overrides=None):
     """A csgo_water_fancy material from a Source1 Water .vmt (flat keyvalues) and its $bottommaterial (flat_below, may be {}).
     What carries over: the water's fog colour ($fogcolor, also the colour things below the surface fade to) and how murky it is
     ($fogend: units of water before you only see the fog colour; WATER_FOG_STRENGTH_AT_300 is the CS2 strength for 300). The rest is a
-    plain, calm CS2 water (no caustics, debris or foam, which Source1 water never had)."""
+    plain CS2 water (no caustics, debris or foam, which Source1 water never had; waves as strong in the map as in a 3D skybox:
+    WATER_ROUGHNESS)."""
     fog = _vmt_color(flat.get("$fogcolor"), (0.2, 0.4, 0.5))
     try:
         fog_end = float(flat.get("$fogend") or 0) or float(flat_below.get("$fogend") or 0) or 300.0
@@ -4120,7 +4509,7 @@ def _cs2_water_vmat_text(mat, flat, flat_below, textures=None, overrides=None):
         # Source1 water fog is a flat colour, not lit by the map: no shadowing / darkening of it here
         ("g_vWaterFogColor", vec(fog)), ('g_flWaterFogStrength', '"%.3f"' % strength), ("g_flWaterFogShadowStrength", '"0.000"'),
         ("g_vWaterDecayColor", vec(refract)), ('g_flWaterDecayStrength', '"%.3f"' % (WATER_DECAY_STRENGTH,)),
-        ("g_flWaterMaxDepth", '"100.000"'), ("g_flUnderwaterDarkening", '"0.000"'),
+        ("g_flWaterMaxDepth", '"%.3f"' % WATER_MAX_DEPTH), ("g_flUnderwaterDarkening", '"0.000"'),
         # Source1 water mixes refraction and reflection by a fifth-power Fresnel term with water's 2% reflectance
         ("g_flReflectance", '"0.020"'), ("g_flFresnelExponent", '"5.000"'), ("g_flReflectionDistanceEffect", '"0.300"'),
         # screen-space reflections (F_REFLECTION_TYPE 2) as CS2's own waters of that type have them (overpasswater, overpass_fountain,
@@ -4128,8 +4517,8 @@ def _cs2_water_vmat_text(mat, flat, flat_below, textures=None, overrides=None):
         # writes on save), which no CS2 water uses
         ("g_flSSRMaxThickness", '"2.000"'), ("g_flSSRStepSize", '"0.200"'), ("g_flSSRSampleJitter", '"0.050"'),
         ("g_vColorTint", '"[1.000000 1.000000 1.000000 0.000000]"'), ("g_flEnvironmentMapBrightness", '"1.000"'), ("g_flLowEndCubeMapIntensity", '"1.000"'),
-        ("g_flGlossiness", '"0.950"'), ("g_flWaterRoughnessMin", '"0.100"'), ("g_flWaterRoughnessMax", '"1.000"'),
-        ("g_flRefractionLimit", '"0.200"'), ("g_flEdgeHardness", '"300.000"'), ("g_flEdgeShapeEffect", '"2.000"'),
+        ("g_flGlossiness", '"0.950"'), ("g_flWaterRoughnessMin", '"%.3f"' % WATER_ROUGHNESS), ("g_flWaterRoughnessMax", '"%.3f"' % WATER_ROUGHNESS),
+        ("g_flRefractionLimit", '"0.200"'), ("g_flEdgeHardness", '"%.3f"' % WATER_EDGE_HARDNESS), ("g_flEdgeShapeEffect", '"2.000"'),
         ("g_nWaveIterations", "3"), ("g_vWaveScale", '"[15.000 15.000]"'), ("g_flWavesSpeed", '"0.500"'),
         ("g_flWavesHeightOffset", '"1.500"'), ("g_flWavesSharpness", '"0.300"'), ("g_flWavesPhaseOffset", '"0.400"'),
         ("g_flWavesNormalStrength", '"1.000"'), ("g_flWavesNormalJitter", '"0.100"'), ("g_flWaterInitialDirection", '"2.483"'),
@@ -4288,17 +4677,20 @@ def _cs2_wave_textures(export_dir: Path):
 
 
 def _water_skybox_name(mat):
-    """the 3D skybox's copy of a converted water material: same look, no fade (materials/x/y.vmat -> materials/x/y_skybox.vmat)"""
+    """the 3D skybox's copy of a converted water material: the same water at the skybox's scale (materials/x/y.vmat -> materials/x/y_skybox.vmat)"""
     return mat[:-5] + "_skybox.vmat" if mat.lower().endswith(".vmat") else mat + "_skybox"
 
 
-def make_cs2_water_vmat(mat, export_dir: Path, blend=None, skybox=False, sky_scale=16.0):
+def make_cs2_water_vmat(mat, export_dir: Path, skybox=False, sky_scale=16.0):
     """Write a CS2 water material for a Source1 Water material at its own path in the addon (WATER_CONVERT). -> (written, why)
-    blend = (lo, hi, scale): the main map's water fades out over WATER_SKYBOX_FADE of its extent lo..hi into the 3D skybox's water behind
-    it (csgo_water_fancy's own Map Settings: g_vMapUVMin / Max, g_flSkyBoxFadeRange, g_flSkyBoxScale = the sky_camera scale).
-    skybox=True: the 3D skybox map's copy (<name>_skybox.vmat), the same water with no fade. The skybox is built at 1 / sky_scale, so
-    its water is that much shallower: Water Max Depth (the depth the fog and decay are measured against) is divided by the scale too, or
-    the shallow skybox sea stays clear and shows the sky through it (pale grey instead of the main sea's colour)."""
+    The water is drawn wherever its mesh is and ends at the mesh's edge, as in CS:GO: csgo_water_fancy's fade into the 3D skybox
+    (g_flSkyBoxFadeRange) is 0. (Until 2026-12-10a a main map's water faded out over the outer tenth of its extent so the skybox water
+    showed behind it. CS:GO had no such fade, and a CS:GO skybox sea is often a ring that starts at the map's edge: mg_piratewars had
+    no skybox water behind the faded band, and its corners looked washed out.)
+    skybox=True: the 3D skybox map's copy (<name>_skybox.vmat), the same water with SkyBox Scale (g_flSkyBoxScale) = the sky_camera's
+    scale: in the 3D skybox view the shader multiplies positions by it before it places the waves (wave texture tile = 30 x Wave Scale
+    units), so only then are the skybox sea's waves the size of the map's. That view takes the water's depth as 1.0 and does not use
+    Edge Hardness, so the copy needs no depth or edge of its own (WATER_MAX_DEPTH)."""
     vmt = mat[:-5] + ".vmt" if mat.lower().endswith(".vmat") else mat + ".vmt"
     src, _ = find_in_source1(vmt)
     if not src:
@@ -4326,13 +4718,9 @@ def make_cs2_water_vmat(mat, export_dir: Path, blend=None, skybox=False, sky_sca
     ov = {}
     if skybox:
         ov = {"g_flSkyBoxFadeRange": '"0.000"', "g_vMapUVMin": '"[-100000.000 -100000.000]"', "g_vMapUVMax": '"[100000.000 100000.000]"',
-              "g_flWaterMaxDepth": '"%.3f"' % (100.0 / max(1.0, float(sky_scale or 16.0)))}
-    elif blend:
-        lo, hi, scale = blend
-        ov = {"g_vMapUVMin": '"[%.3f %.3f]"' % (lo[0], lo[1]), "g_vMapUVMax": '"[%.3f %.3f]"' % (hi[0], hi[1]),
-              "g_flSkyBoxFadeRange": '"%.3f"' % WATER_SKYBOX_FADE, "g_flSkyBoxScale": '"%.3f"' % scale}
+              "g_flSkyBoxScale": '"%.3f"' % max(1.0, float(sky_scale or 16.0))}
     else:
-        # no 3D skybox water behind it: no fade, and Map UV Min / Max over the whole Hammer world (+-16384). Outside the 3D skybox view,
+        # no fade, and Map UV Min / Max over the whole Hammer world (+-16384). Outside the 3D skybox view,
         # csgo_water_fancy discards every water pixel whose world x / y lies outside Map UV Min / Max (its pixel shader: a hard edge
         # when the fade range is 0); unset, that box is the shader default -10272 -10199 .. 10241 10241, and water beyond it was not
         # drawn while its mesh was there (mg_tomgreens' figure-8 pools, x 6672..13572: cut off at x = 10241, in Hammer and in game)
@@ -4342,8 +4730,7 @@ def make_cs2_water_vmat(mat, export_dir: Path, blend=None, skybox=False, sky_sca
         # compiled by this script after the water pass (compile_generated_assets), every run, even when the text is unchanged: Hammer
         # kept an older compile of a rewritten water vmat (tomgreens: the .vmat_c's source checksum was the previous version's)
         _gen_asset(export_dir, Path(dst).relative_to(export_dir).as_posix())
-    what = "3D skybox copy" if skybox else ("fades into the 3D skybox over %g of its extent" % WATER_SKYBOX_FADE if blend else
-                                            "no 3D skybox fade, drawn over the whole world")
+    what = "3D skybox copy" if skybox else "no 3D skybox fade, drawn over the whole world"
     return (False, err) if err else (True, f"written from {vmt}; {what}")
 
 
@@ -4767,6 +5154,9 @@ def _vpcf_path(ind, start_cp=0, end_cp=1, bulge=0.0, start_off=None, end_off=Non
 def _vpcf_system(max_particles, color, radius, renderers, emitters, initializers, operators, extra=""):
     def sect(name, lines):
         return f"\tm_{name} =\n\t[\n" + "\n".join(lines) + "\n\t]\n" if lines else ""
+    if PARTICLE_ENDCAP_DECAY and not any('"C_OP_Decay"' in ln for ln in operators):
+        # nothing here kills a particle: see PARTICLE_ENDCAP_DECAY
+        operators = list(operators) + _vpcf_block("\t\t", "C_OP_EndCapTimedDecay", [("m_flDecayTime", _pf_lines("", m_flLiteralValue="0.0"))])
     return VPCF66_HEADER + (
         "{\n\t_class = \"CParticleSystemDefinition\"\n\tm_nBehaviorVersion = 12\n"
         f"\tm_nMaxParticles = {int(max_particles)}\n"
@@ -4881,14 +5271,27 @@ def _beam_shape(ind, kv, n, bulge, draw_bulge=True):
              With noise (bulge) a path from control point 0 to control point 0 + csgo_beam_vec instead, redrawn every frame (the entity's
              angles are zeroed, so control point 0's axes are the world's whichever way the path offset is read)
     "local"  one mover carries both ends: the same in the entity's own axes, locked to it (position and rotation) so the beam turns with it
+    "trace"  a spotlight a mover carries (SPOTLIGHT_BEAM_TRACE): a path from control point 0 to control point 1, kept every frame, where
+             control point 1 is put by the particle itself: where a trace from the lamp along the beam stops (_beam_trace_pre)
     ""       the end moves on its own: a path from control point 0 to control point 1 (an entity), kept every frame.
-    The first two need no entity at the far end at all (a control point entity is what made beams come and go in game)."""
+    The first three need no entity at the far end at all (a control point entity is what made beams come and go in game)."""
     mode = (kv.get("csgo_beam_mode") or "").strip()
     try:
         vec = [float(x) for x in (kv.get("csgo_beam_vec") or "").split()][:3]
     except ValueError:
         vec = []
     life = _init_float_lines(ind, CSGO_FOREVER, CSGO_FOREVER, 1)
+    if mode == "trace" and len(vec) == 3:
+        import zlib
+        reach = max(1.0, _steam_num(kv, "csgo_spot_max", 0.0) or 1.0)
+        tag = "_tr%d_h%06x" % (int(round(reach)), zlib.crc32(("trace " + " ".join(f"{round(x, 1) + 0.0:.1f}" for x in vec)).encode()) & 0xffffff)
+        path = _vpcf_path("")
+        return (_vpcf_block(ind, "C_INIT_CreateSequentialPath", [("m_flNumToAssign", f"{float(n):.1f}"), ("m_bLoop", "false"), ("m_PathParams", path)])
+                + life,
+                _vpcf_block(ind, "C_OP_MaintainSequentialPath", [("m_flNumToAssign", f"{float(n):.1f}"), ("m_flCohesionStrength", "1.0"),
+                                                                 ("m_flTolerance", "0.0"), ("m_bLoop", "false"), ("m_PathParams", path)])
+                + _vpcf_beam_line(ind, n, 1, (0.0, 0.0, 0.0)),      # exactly on the line to control point 1, this frame's
+                reach, tag)
     if mode in ("world", "local") and len(vec) == 3:
         import zlib
         L = max(1.0, math.sqrt(sum(x * x for x in vec)))
@@ -4916,6 +5319,32 @@ def _beam_shape(ind, kv, n, bulge, draw_bulge=True):
             _vpcf_block(ind, "C_OP_MaintainSequentialPath", [("m_flNumToAssign", f"{float(n):.1f}"), ("m_flCohesionStrength", "1.0"),
                                                              ("m_flTolerance", "0.0"), ("m_bLoop", "false"), ("m_PathParams", path)]),
             max(1.0, _steam_num(kv, "csgo_beam_len", 0.0) or 1.0), "")
+
+
+def _beam_trace_pre(vec, reach):
+    """m_PreEmissionOperators of a traced spotlight beam (_beam_shape "trace"): what puts control point 1, the beam's far end, every
+    frame before the beam is drawn.
+    CS:GO (point_spotlight.cpp, a spotlight with a move parent): SpotlightThink every tick -> SpotlightCurrentPos traces a line from the
+    lamp along its forward axis (MASK_SOLID_BRUSHONLY) and the beam's end goes where it stops; the beam fades out over its length, at
+    most SpotlightLength (ComputeRenderInfo).
+    Here, in the player's own game: C_OP_SetControlPointToImpactPoint traces from control point 0 (the lamp) along its forward axis,
+    reach units at most, against the static world, and puts control point 1 where that stops (at the full reach when nothing is in
+    the way). The static world only: a brush entity or a prop on the lamp's own mover (its housing, the lamp model the spotlight
+    sits in) would end the beam at the lamp, and a particle's trace cannot leave those out.
+    The operator and its fields: CS2's particles.dll schema. That a zero "trace direction override" means the control point's forward
+    axis, and that an update rate of 0 means every frame: CS:GO's client.dll (C_OP_SetControlPointToImpactPoint::Operate), which CS2's
+    operator is imported from field for field (source1import.exe)."""
+    ind = "\t\t"
+    v = f"[ {_kv_f(vec[0])}, {_kv_f(vec[1])}, {_kv_f(vec[2])} ]"
+    # (nothing else writes control point 1. 2026-12-05a also put it at the resting end first, every frame, and ba_jail_ds_dom's disco
+    # beams flickered in game: taken to be the two operators taking turns, not confirmed)
+    ops = (_vpcf_block(ind, "C_OP_SetControlPointToImpactPoint", [
+               ("m_nCPOut", "1"), ("m_nCPIn", "0"), ("m_flUpdateRate", "0.0"),
+               ("m_flTraceLength", _pf_lines("", m_flLiteralValue=f"{float(reach):.1f}")),
+               ("m_flStartOffset", "0.5"), ("m_flOffset", "0.0"), ("m_vecTraceDir", "[ 0.0, 0.0, 0.0 ]"),
+               ("m_CollisionGroupName", '"NONE"'), ("m_nTraceSet", '"PARTICLE_TRACE_SET_STATIC"'),
+               ("m_bSetToEndpoint", "true"), ("m_bTraceToClosestSurface", "false"), ("m_bIncludeWater", "false")]))
+    return "\tm_PreEmissionOperators =\n\t[\n" + "\n".join(ops) + "\n\t]\n"
 
 
 def make_beam_particle(export_dir: Path, kv: dict, cls: str):
@@ -4970,7 +5399,8 @@ def make_beam_particle(export_dir: Path, kv: dict, cls: str):
         spot_ob = hdr * CSGO_SPOT_BRIGHTNESS / 255.0 * SPOTLIGHT_BEAM_GAIN
         w = min(CSGO_BEAM_MAX_WIDTH, max(0.5, _steam_num(kv, "width", 10.0)))
         inits_, ops_, L, gtag = _beam_shape(ind, kv, 2, 0.0)
-        moving = not gtag and bool(kv.get("parentname"))      # length changes: the texture stretched over the control points' distance
+        traced = gtag.startswith("_tr")                        # (SPOTLIGHT_BEAM_TRACE: its end is where its own trace stops)
+        moving = traced or (not gtag and bool(kv.get("parentname")))      # length changes: the texture stretched over the control points' distance
         name = (f"spot_glow_test02_w{_sn(w)}_" + ("lcp" if moving else f"l{int(round(L))}") + f"_c{col[0]}_{col[1]}_{col[2]}"
                 + f"_o{_sn(round(spot_ob, 4))}" + gtag)
         rel = f"particles/laser/{name}.vpcf"
@@ -4983,9 +5413,11 @@ def make_beam_particle(export_dir: Path, kv: dict, cls: str):
             _vpcf_block(ind, "C_OP_InstantaneousEmitter", [("m_nParticlesToEmit", _pf_lines("", m_flLiteralValue="2.0"))]),
             inits_ + _vpcf_block(ind, "C_INIT_RemapParticleCountToScalar", [("m_nInputMin", "0"), ("m_nInputMax", "1"), ("m_nFieldOutput", "7"),
                                                                             ("m_flOutputMin", "1.0"), ("m_flOutputMax", "0.0")]),
-            ops_, extra="\tm_bInfiniteBounds = true\n")
+            ops_, extra="\tm_bInfiniteBounds = true\n"
+            + (_beam_trace_pre([float(x) for x in kv["csgo_beam_vec"].split()[:3]], L) if traced else ""))
         _write_particle(export_dir, rel, body, vtex_rel)
-        return True, f"spotlight beam {2 * w:g} wide, fading out over {'its length' if moving else f'{L:g} units'}, glow_test02 x {spot_ob:g} (64/255 x SPOTLIGHT_BEAM_GAIN)", rel
+        return True, (f"spotlight beam {2 * w:g} wide, fading out over {'its length' if moving else f'{L:g} units'}, glow_test02 x {spot_ob:g} (64/255 x SPOTLIGHT_BEAM_GAIN)"
+                      + (f"; traced by the particle every frame, {L:g} units at most (SPOTLIGHT_BEAM_TRACE)" if traced else "")), rel
     # env_laser / env_beam
     tex = _steam_str(kv, "texture", "sprites/laserbeam.spr")
     w = min(CSGO_BEAM_MAX_WIDTH, max(0.0, _steam_num(kv, "width" if cls == "env_laser" else "BoltWidth", 2.0)))
@@ -6088,6 +6520,10 @@ def convert_lasers_and_teslas(vmap_paths, export_dir: Path):
                     # noise: CS2's path bulge comes out at nothing on a path from control point 0 to itself plus an offset (mg_hellz's
                     # mg_rot_laser, noise 10, drew straight), so a noisy beam is drawn to its end marker (control point 1) like a moving one
                     geo = ("", "")
+                if geo[0] == "local" and SPOTLIGHT_BEAM_TRACE and kv.get("csgo_spotlight") == "1" and _steam_num(kv, "csgo_spot_max", 0) > 0:
+                    # a spotlight carried by a mover: CS:GO traced it every tick (CPointSpotlight::SpotlightThink with a move parent), so
+                    # its particle traces it (_beam_shape "trace"). csgo_beam_vec stays its end where the map placed it, in its own axes
+                    geo = ("trace", geo[1])
                 if geo[0] == "world" and _steam_num(kv, "NoiseAmplitude", 0) >= 0.25 and any(abs(float(a)) > 1e-3 for a in m.g(e, b"angles", [0, 0, 0])):
                     # a noisy fixed beam is a path to control point 0 + its end offset: zero angles make that offset world axes either way
                     dmx.set_(m.E[e], b"angles", dmx.T_QANG, [0.0, 0.0, 0.0])
@@ -6210,7 +6646,8 @@ def convert_lasers_and_teslas(vmap_paths, export_dir: Path):
             if strike:
                 extra.append(f"struck for {kv.get('life')} s every {kv.get('life')} + {kv.get('StrikeTime') or 0} s while on, as CS:GO (see STRIKES)")
             changed += 1
-            how = {"world": "its end baked in (neither end moves)", "local": "its end baked in, turning with the mover that carries both ends"}
+            how = {"world": "its end baked in (neither end moves)", "local": "its end baked in, turning with the mover that carries both ends",
+                   "trace": "its end found by the particle's own trace from the lamp every frame, as its mover carries it"}
             rows.append(f"CONVERTED\t{who}\t-> info_particle_system {rel}"
                         + (", the spotlight's halo" if kv.get("csgo_spotlight") == "halo" else f", to {end_name}: {how[geo[0]]}" if geo[0]
                            else f", to {end_name} through control point 1 on marker {end_marker}"
@@ -7699,6 +8136,8 @@ def convert_spotlights(vmap_paths, vmf_path):
                             mk["csgo_spot_off"] = fl_(R_.T @ (np.array(o, float) - po_))
                             mk["csgo_spot_dir"] = fl_(R_.T @ np.array(fwd, float))
                             mk["csgo_spot_max"] = "%g" % _num(kv.get("spotlightlength", "500"), 500.0)
+                            if SPOTLIGHT_DYNAMIC_LIGHT and not sf_ & 2:
+                                mk["csgo_spot_light"] = "1"      # it carries the spotlight's dynamic light (the lighting step parents it here)
                     except ValueError:
                         pass
             m.new_entity("info_particle_system", end, mk)
@@ -7713,9 +8152,11 @@ def convert_spotlights(vmap_paths, vmf_path):
                 props["targetname"] = nm
             if par:
                 props["parentname"] = par
+                props["csgo_spot_max"] = "%g" % max(1.0, _num(kv.get("spotlightlength", "500"), 500.0))     # how far CS:GO traced it as it moved
             m.new_entity("env_laser", o, props, angles=ang)
             # the halo at the lamp: a second particle of the same name (inputs and colour copies reach both)
-            m.new_entity("env_laser", o, dict(props, csgo_spotlight="halo", texture="sprites/light_glow03.vmt"), angles=ang)
+            m.new_entity("env_laser", o, dict({k_: v_ for k_, v_ in props.items() if k_ != "csgo_spot_max"}, csgo_spotlight="halo",
+                                              texture="sprites/light_glow03.vmt"), angles=ang)
             n_new += 1
             rows.append(f"REBUILT\t{who}\tbeam + halo (env_lasers made particles by the laser pass) to {en}, {length:g} units"
                         + ("" if sf_ & 2 else "; its dynamic light is rebuilt by the lighting step (SPOTLIGHT_DYNAMIC_LIGHT)" if SPOTLIGHT_DYNAMIC_LIGHT else "; its dynamic light is not rebuilt")
@@ -8907,6 +9348,10 @@ def split_thin_triggers(vmap_paths):
     return out
 
 
+CSGO_BREAKABLE_EXPLOSION_FLAGS = 0x428   # CS:GO server.dll CBreakable::Die (func_breakable, func_physbox) -> ExplosionCreate( .., 0x428 ):
+                                         # no sparks (32), no dynamic light (1024), no smoke (8)
+
+
 def convert_explode_magnitude(vmap_paths):
     """EXPLODE_MAGNITUDE: see the setting. Rerun-safe (the env_explosion is found by its name). -> log lines"""
     out, total = [], 0
@@ -8932,13 +9377,14 @@ def convert_explode_magnitude(vmap_paths):
             if tn.lower() in names:
                 rows.append(f"KEPT\t{who}\texplodemagnitude {mag:g}: env_explosion {tn}")
                 continue
-            props = {"targetname": tn, "iMagnitude": str(int(round(mag)))}
+            props = {"targetname": tn, "iMagnitude": str(int(round(mag))), "spawnflags": str(CSGO_BREAKABLE_EXPLOSION_FLAGS)}
             if m.name(e):
                 props["parentname"] = m.name(e)
             m.new_entity("env_explosion", c, props)
             m.add_conn(e, "OnBreak", tn, "Explode", "", 0.0, -1)
             names.add(tn.lower())
-            rows.append(f"ADDED\t{who}\texplodemagnitude {mag:g} -> env_explosion {tn} (iMagnitude {int(round(mag))}) at its centre, set off by its OnBreak")
+            rows.append(f"ADDED\t{who}\texplodemagnitude {mag:g} -> env_explosion {tn} (iMagnitude {int(round(mag))}, spawnflags "
+                        f"{CSGO_BREAKABLE_EXPLOSION_FLAGS}) at its centre, set off by its OnBreak")
             total += 1
         if not any(r.startswith("ADDED") for r in rows):
             _keep_map(m, vp)
@@ -8950,6 +9396,612 @@ def convert_explode_magnitude(vmap_paths):
                 continue
         out += ([f"# {vn}"] + rows) if rows else []
     out.insert(0, f"# breakables that explode when broken (explodemagnitude), given an env_explosion: {total}")
+    return out
+
+
+# ---- ENV_EXPLOSION_PARTICLE: CS:GO's env_explosion effect as generated particles. Every CS:GO number is read from CS:GO's client.dll /
+#      server.dll (see the setting); the CS2 side follows the particle functions as the Source 2 Viewer (ValveResourceFormat) implements them.
+CSGO_EXPLOSION_SPREAD = 0.7                       # CreateCore / CreateDebris: force clamped to 2..2, spread = 1 - 0.15 x 2
+CSGO_EXPLOSION_DECAY = 2.0 * math.log(1e4)        # CExplosionParticle::UpdateVelocity: v *= exp(ln(0.0001) x dt / 0.5) -> e^(-18.42 t)
+CSGO_EXPLOSION_MIN_SPEED = 32.0                   # ... and a particle slower than 32 u/s is put back to 32 along its direction
+CSGO_EXPLOSION_SPIN_DECAY = 8.0                   # CExplosionParticle::UpdateRoll: roll speed *= 1 - 8 dt a frame (e^(-8 t)) ...
+CSGO_EXPLOSION_SPIN_FLOOR = 0.5                   # ... but never below 0.5 rad/s
+CSGO_EXPLOSION_NEAR_FADE = (64.0, 128.0)          # CreateCore: SetNearClip( 64, 128 ) on the emitter of the smoke, embers and fireballs;
+                                                  # CSimpleEmitter::RenderParticles: alpha x clamp((depth in front of the camera - 64) / 64, 0, 1)
+CSGO_SPARK_DAMPEN = 8.0                           # CTrailParticles (the sparks, bitsPARTICLE_TRAIL_VELOCITY_DAMPEN): v *= 1 - 8 dt a frame
+CSGO_SPARK_GRAVITY = 200.0                        # CreateDebris: the sparks' m_ParticleCollision.SetGravity( 200 )
+CSGO_FLECK_GRAVITY = 800.0                        # CreateDebris: m_ParticleCollision.Setup( .., 0.9, 512, 1024, 800, 0.5 )
+CSGO_FLECK_BOUNCE = 0.5
+CSGO_FLECK_REST_SPEED = 48.0                      # CParticleCollision::MoveParticle: a chip that meets a floor (normal z >= 0.5) at |v.z| <= 48
+                                                  # stops there for good, velocity and roll speed set to 0
+CSGO_EXPLOSION_SOUND = "BaseExplosionEffect.Sound"   # C_BaseExplosionEffect::PlaySound (CS2's "default" explosion type plays it too)
+CSGO_EXPLOSION_ICE_SOUND = "explode_3"            # ... the sound alone for an ice explosion (CS:GO spawnflag 32768)
+CSGO_NO_DLIGHT, CS2_NO_DLIGHT = 1024, 128         # env_explosion's "no dynamic light" spawnflag: CS:GO server.dll CEnvExplosion::InputExplode (TE flag
+                                                  # 2 unless 1024); CS2 server.dll 0xd8c5c0 (TE flag 2 unless 128)
+CSGO_GLARE_LIFE = 0.1                             # CExplosionOverlay::Update (client.dll vtable 0x10cd2d90): drawn 0.1 s, colour x (1 - t / 0.1) ...
+CSGO_GLARE_GROW = 16.0                            # ... and its size + 16 a second
+CSGO_GLARE_SIZE = (0.05, 0.025)                   # C_TEExplosion::PostDataUpdate: its sprite's size (across, up) at the start ...
+CSGO_GLARE_COLOUR = (1.0, 0.9, 0.7)               # ... and colour
+CSGO_GLARE_CONE = math.cos(math.radians(40.0))    # CWarpOverlay::Draw 0x103b84c0: drawn only within 40 degrees of the view's middle
+CSGO_GLARE_SIZE_MUL = (150.0, 70.0)               # CGlowOverlay::CalcSpriteColorAndSize: size x 150 at the edge of the 40 degrees .. x 70 in the
+                                                  # middle, colour x 0 .. 1 (and x its visibility)
+CSGO_GLARE_DISTANCE = 100.0                       # CGlowOverlay::CalcBasis: a quad of that size, 100 units in front of the camera, facing it
+CSGO_GLARE_FADE_IN = 0.0625                       # CGlowOverlay::UpdateGlowObstruction: the visibility (a pixel query of the origin) starts at 0
+                                                  # and moves towards what is seen by 1 / 0.0625 a second (PixelVisibility_FractionVisible)
+_EXPLOSION_MATERIALS = {"fire": ["effects/fire_cloud2"], "embers": ["effects/fire_embers1", "effects/fire_embers2"],
+                        "smoke": ["particle/particle_noisesphere"], "flecks": ["effects/fleck_cement1", "effects/fleck_cement2"],
+                        "glare": ["sun/overlay"]}
+_PF_POS, _PF_LIFE, _PF_PREV, _PF_RADIUS, _PF_ROLL, _PF_ROLLSPEED, _PF_COLOR, _PF_ALPHA, _PF_TRAIL = 0, 1, 2, 3, 4, 5, 6, 7, 10
+_PF_SVEC, _PF_S0, _PF_NORMAL, _PF_S1, _PF_S2 = 17, 18, 21, 26, 27     # scratch vector, scratch floats (18, 26, 27), normal
+_X_CP_DIR, _X_CP_LIGHT = 7, 16                    # control points _x_dir_pre fills: CS:GO's m_vecDirection, the smoke's light point
+_X_DIR_UP_BIAS = 0.1                              # see _x_dir_pre
+
+
+def _drag_per_30(rate):
+    """the drag of C_OP_BasicMovement that slows a particle as e^(-rate t): the step is scaled by (1 - drag)^(30 dt) every frame"""
+    return 1.0 - math.exp(-rate / 30.0)
+
+
+def _xf(v) -> str:
+    s = f"{float(v):.6f}".rstrip("0")
+    return s + "0" if s.endswith(".") else s
+
+
+def _xpf(ptype="PF_TYPE_LITERAL", curve=None, compare=None, **ov) -> list:
+    """a CPerParticleFloatInput (the editor's full field list, _pf_lines) with fields given as numbers or kv3 text, an optional curve
+    (curve = ([(x, y, slope), ..], (x0, y0, x1, y1)): cubic Hermite keys with free tangents, the domain) and m_flCompareValue (MIN / MAX)"""
+    ov = {k: (_xf(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for k, v in ov.items()}
+    if curve:
+        ov["m_nMapType"] = '"PF_MAP_TYPE_CURVE"'
+    lines = _pf_lines("", ptype, **ov)
+    if curve:
+        keys, (x0, y0, x1, y1) = curve
+        i = lines.index("\tm_Curve = ")
+        block = ["\tm_Curve = ", "\t{", "\t\tm_spline = ", "\t\t["]
+        for x, y, s in keys:
+            block += ["\t\t\t{", f"\t\t\t\tx = {_xf(x)}", f"\t\t\t\ty = {_xf(y)}", f"\t\t\t\tm_flSlopeIncoming = {_xf(s)}",
+                      f"\t\t\t\tm_flSlopeOutgoing = {_xf(s)}", "\t\t\t},"]
+        block += ["\t\t]", "\t\tm_tangents = ", "\t\t["]
+        block += ["\t\t\t{", '\t\t\t\tm_nIncomingTangent = "CURVE_TANGENT_FREE"', '\t\t\t\tm_nOutgoingTangent = "CURVE_TANGENT_FREE"', "\t\t\t},"] * len(keys)
+        block += ["\t\t]", f"\t\tm_vDomainMins = [ {_xf(x0)}, {_xf(y0)} ]", f"\t\tm_vDomainMaxs = [ {_xf(x1)}, {_xf(y1)} ]", "\t}"]
+        lines = lines[:i] + block + lines[i + 7:]
+    if compare is not None:
+        lines = [f"\tm_flCompareValue = {_xf(compare)}" if ln.strip().startswith("m_flCompareValue") else ln for ln in lines]
+    return lines
+
+
+def _xpv(vtype, lit=(0, 0, 0), attr=6, comps=None, rmin=(0, 0, 0), rmax=(0, 0, 0), cp=0, cpscale=(1, 1, 1)) -> list:
+    """a CPerParticleVecInput / CParticleCollectionVecInput (the editor's full field list): PVEC_TYPE_LITERAL (lit), PVEC_TYPE_PARTICLE_VECTOR
+    (attribute attr), PVEC_TYPE_FLOAT_COMPONENTS (comps: three _xpf lists), PVEC_TYPE_RANDOM_UNIFORM (each axis uniform in rmin .. rmax),
+    PVEC_TYPE_CP_VALUE (control point cp's position x cpscale), PVEC_TYPE_CLOSEST_CAMERA_POSITION"""
+    v3 = lambda v: f"[ {_xf(v[0])}, {_xf(v[1])}, {_xf(v[2])} ]"
+    out = ["{", f'\tm_nType = "{vtype}"', f"\tm_vLiteralValue = {v3(lit)}", "\tm_LiteralColor = [ 0, 0, 0 ]", '\tm_NamedValue = ""',
+           "\tm_bFollowNamedValue = false", f"\tm_nVectorAttribute = {attr}", "\tm_vVectorAttributeScale = [ 1.0, 1.0, 1.0 ]",
+           f"\tm_nControlPoint = {cp}", "\tm_nDeltaControlPoint = 0", f"\tm_vCPValueScale = {v3(cpscale)}",
+           "\tm_vCPRelativePosition = [ 0.0, 0.0, 0.0 ]", "\tm_vCPRelativeDir = [ 1.0, 0.0, 0.0 ]"]
+    for name, c in zip(("m_FloatComponentX", "m_FloatComponentY", "m_FloatComponentZ"), comps or [_pf_lines("")] * 3):
+        out += [f"\t{name} = "] + ["\t" + ln for ln in c]
+    out += ["\tm_FloatInterp = "] + ["\t" + ln for ln in _pf_lines("")]
+    out += ["\tm_flInterpInput0 = 0.0", "\tm_flInterpInput1 = 1.0", "\tm_vInterpOutput0 = [ 0.0, 0.0, 0.0 ]",
+            "\tm_vInterpOutput1 = [ 1.0, 1.0, 1.0 ]", "\tm_Gradient = ", "\t{", "\t\tm_Stops = [  ]", "\t}",
+            f"\tm_vRandomMin = {v3(rmin)}", f"\tm_vRandomMax = {v3(rmax)}", "}"]
+    return out
+
+
+def _xpv_cp(cp, scale=1.0):
+    return _xpv("PVEC_TYPE_CP_VALUE", cp=cp, cpscale=(scale, scale, scale))
+
+
+def _xpf_float(field, **ov):
+    return _xpf("PF_TYPE_PARTICLE_FLOAT", m_nScalarAttribute=str(field), **ov)
+
+
+def _xpv_float3(field):
+    f = _xpf_float(field)
+    return _xpv("PVEC_TYPE_FLOAT_COMPONENTS", comps=[f, f, f])
+
+
+def _x_init_float(ind, field, pf, method="PARTICLE_SET_REPLACE_VALUE"):
+    return _vpcf_block(ind, "C_INIT_InitFloat", [("m_InputValue", pf), ("m_nOutputField", str(field)), ("m_nSetMethod", f'"{method}"')])
+
+
+def _x_init_vec(ind, field, pv, method="PARTICLE_SET_REPLACE_VALUE", normalized=False):
+    return _vpcf_block(ind, "C_INIT_InitVec", [("m_InputValue", pv), ("m_nOutputField", str(field)), ("m_nSetMethod", f'"{method}"'),
+                                               ("m_bNormalizedOutput", "true" if normalized else "false")])
+
+
+def _x_scalar(ind, expr, in1, in2, field, op=False):
+    """field = in1 <expr> in2 (SCALAR_EXPRESSION_*), at creation or (op) every frame; the result is written as it is (no degrees)"""
+    return _vpcf_block(ind, "C_OP_SetAttributeToScalarExpression" if op else "C_INIT_SetAttributeToScalarExpression",
+                       [("m_nExpression", f'"SCALAR_EXPRESSION_{expr}"'), ("m_flInput1", in1), ("m_flInput2", in2),
+                        ("m_nOutputField", str(field)), ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"')])
+
+
+def _x_vector(ind, expr, in1, in2, field, normalized=False):
+    """field = in1 <expr> in2 (VECTOR_EXPRESSION_*, component by component; normalized afterwards), at creation"""
+    return _vpcf_block(ind, "C_INIT_SetVectorAttributeToVectorExpression",
+                       [("m_nExpression", f'"VECTOR_EXPRESSION_{expr}"'), ("m_vInput1", in1), ("m_vInput2", in2),
+                        ("m_nOutputField", str(field)), ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"'),
+                        ("m_bNormalizedOutput", "true" if normalized else "false")])
+
+
+def _x_rand(lo, hi, flip=False):
+    return _xpf("PF_TYPE_RANDOM_UNIFORM", m_flRandomMin=lo, m_flRandomMax=hi, m_bHasRandomSignFlip="true" if flip else "false")
+
+
+def _x_lit(v):
+    return _xpf(m_flLiteralValue=v)
+
+
+def _x_exp_curve(rate, t_end):
+    """e^(-rate x age) over 0 .. t_end seconds as Hermite keys with the exact slope at each key (holds the last value after t_end)"""
+    xs = [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.55, 0.7, 0.9, 1.2, 1.6, 2.2, 3.0]
+    keys = [(x, math.exp(-rate * x), -rate * math.exp(-rate * x)) for x in xs if x <= t_end + 1e-9]
+    return keys, (0.0, 0.0, t_end, 1.0)
+
+
+def _x_sq_fade():
+    """(1 - t)^2 of the normalised age: CExplosionParticle::UpdateAlpha and UpdateColor (Bias(1 - t, 0.25)); exact as one Hermite segment"""
+    return _xpf("PF_TYPE_PARTICLE_AGE_NORMALIZED", curve=([(0.0, 1.0, -2.0), (1.0, 0.0, 0.0)], (0.0, 0.0, 1.0, 1.0)))
+
+
+def _x_dir_pre(mag, light=False):
+    """m_PreEmissionOperators that put CS:GO's m_vecDirection (the way the explosion's parts are thrown) into control point 7 once, when the
+    part starts, before its particles are made; with light, also the smoke's light point (origin + 32 x that) into control point 16.
+    CS:GO (client.dll 0x102b3720, C_BaseExplosionEffect::GetForceDirection; C_BaseExplosionEffect::Create passes the explosion's magnitude):
+    a trace of iMagnitude units from the origin along each of +-x, +-y, +-z (CONTENTS_SOLID: the world, solid brush entities and props);
+    direction = normalize(sum of -axis x (1 - fraction)), and straight up when that sum is exactly zero (nothing hit). The sum is
+    sum(end - origin) / magnitude, with end where the trace stopped: here C_OP_SetControlPointToImpactPoint puts control points 1-6 at the
+    six ends (at the full length when nothing is hit; the static world, brush entities and physics objects: whether players count is not
+    known), C_OP_SetControlPointToVectorExpression adds them up. Each pair is summed relative to the origin (two ends minus twice the
+    origin), so a trace that hits nothing adds only float rounding: under 0.004 units a pair within the +-16384 map limits, under 0.007 for
+    all three. _X_DIR_UP_BIAS (0.1 units up) is added before normalizing: "nothing hit" points up as CS:GO's exact zero did, and a real
+    direction tilts by under 3 degrees once a hit is 2 units or more inside the trace's length."""
+    ind = "\t\t"
+
+    def vexpr(out_cp, expr, in1, in2, norm=False):
+        return _vpcf_block(ind, "C_OP_SetControlPointToVectorExpression", [
+            ("m_bRunOnce", "true"), ("m_nExpression", f'"VECTOR_EXPRESSION_{expr}"'), ("m_nOutputCP", str(out_cp)),
+            ("m_vInput1", in1), ("m_vInput2", in2), ("m_bNormalizedOutput", "true" if norm else "false")])
+    ops = []
+    for i, a in enumerate(((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))):
+        ops += _vpcf_block(ind, "C_OP_SetControlPointToImpactPoint", [
+            ("m_bRunOnce", "true"), ("m_nCPOut", str(i + 1)), ("m_nCPIn", "0"), ("m_flUpdateRate", "0.0"),
+            ("m_flTraceLength", _x_lit(float(mag))), ("m_flStartOffset", "0.0"), ("m_flOffset", "0.0"),
+            ("m_vecTraceDir", f"[ {_xf(a[0])}, {_xf(a[1])}, {_xf(a[2])} ]"), ("m_CollisionGroupName", '"NONE"'),
+            ("m_nTraceSet", '"PARTICLE_TRACE_SET_ALL"'), ("m_bSetToEndpoint", "true"), ("m_bTraceToClosestSurface", "false"),
+            ("m_bIncludeWater", "false")])
+    for k, (a, b) in enumerate(((1, 2), (3, 4), (5, 6))):      # 9 = x pair, 11 = y pair, 13 = z pair (8, 10, 12 their plain sums)
+        ops += vexpr(8 + 2 * k, "ADD", _xpv_cp(a), _xpv_cp(b))
+        ops += vexpr(9 + 2 * k, "SUBTRACT", _xpv_cp(8 + 2 * k), _xpv_cp(0, 2.0))
+    ops += vexpr(14, "ADD", _xpv_cp(9), _xpv_cp(11))
+    ops += vexpr(15, "ADD", _xpv_cp(14), _xpv_cp(13))
+    ops += vexpr(_X_CP_DIR, "ADD", _xpv_cp(15), _xpv("PVEC_TYPE_LITERAL", lit=(0.0, 0.0, _X_DIR_UP_BIAS)), norm=True)
+    if light:
+        ops += vexpr(_X_CP_LIGHT, "ADD", _xpv_cp(0), _xpv_cp(_X_CP_DIR, 32.0))
+    return "\tm_PreEmissionOperators =\n\t[\n" + "\n".join(ops) + "\n\t]\n"
+
+
+def _x_renderer(ind, tex, trails=False, extra=()):
+    vtex, add, over = tex
+    fields = [("m_nOutputBlendMode", '"PARTICLE_OUTPUT_BLEND_MODE_ADD"' if add else '"PARTICLE_OUTPUT_BLEND_MODE_ALPHA"')] + _vpcf_csgo_colours()
+    fields += list(extra)
+    fields += [("m_vecTexturesInput", ["[", "\t{", f'\t\tm_hTexture = resource:"{vtex}"', "\t},", "]"])]
+    if abs(over - 1.0) > 1e-6:
+        fields.append(("m_flOverbrightFactor", _xf(over)))
+    if trails:
+        # CTrailParticles::RenderParticles: a streak from the particle along its velocity, |v| x length x (1 - t) long (Tracer_Draw from the
+        # particle forward: m_flForwardShift 1), its full width min(length, width): half width = radius, at most half the length
+        fields += [("m_flLengthScale", "1.0"), ("m_flMaxLength", "100000.0"), ("m_flMinLength", "0.0"), ("m_flLengthFadeInTime", "0.0"),
+                   ("m_flConstrainRadiusToLengthRatio", "0.5"), ("m_flForwardShift", "1.0")]
+    return _vpcf_block(ind, "C_OP_RenderTrails" if trails else "C_OP_RenderSprites", fields)
+
+
+def _x_emit(ind, lo, hi=None):
+    n = _x_lit(lo) if hi is None else _x_rand(lo, hi + 0.999)
+    return _vpcf_block(ind, "C_OP_InstantaneousEmitter", [("m_nParticlesToEmit", n)])
+
+
+def _x_box(ind, lo, hi):
+    return _vpcf_block(ind, "C_INIT_CreateWithinBox", [("m_vecMin", _xpv("PVEC_TYPE_LITERAL", lit=lo)),
+                                                         ("m_vecMax", _xpv("PVEC_TYPE_LITERAL", lit=hi)), ("m_bLocalSpace", "false")])
+
+
+def _x_direction(ind, lo, hi, d_rand=None):
+    """the normal (kept as the particle's direction) = normalize(each axis uniform in lo .. hi + D [x uniform d_rand]): CS:GO's
+    dir = normalize(RandomVector(lo, hi) + m_vecDirection [x RandomFloat(d_rand)]), D = m_vecDirection in control point 7 (_x_dir_pre)"""
+    out = _x_init_vec(ind, _PF_NORMAL, _xpv("PVEC_TYPE_RANDOM_UNIFORM", rmin=lo, rmax=hi))
+    if d_rand is None:
+        return out + _x_init_vec(ind, _PF_NORMAL, _xpv_cp(_X_CP_DIR), "PARTICLE_SET_ADD_TO_CURRENT_VALUE", True)
+    out += _x_init_float(ind, _PF_S2, _x_rand(*d_rand))
+    out += _x_vector(ind, "MUL", _xpv_cp(_X_CP_DIR), _xpv_float3(_PF_S2), _PF_SVEC)
+    return out + _x_vector(ind, "ADD", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_NORMAL), _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_SVEC),
+                           _PF_NORMAL, normalized=True)
+
+
+def _x_dev(ind, absolute=True):
+    """scratch 18 = |direction . D| (CS:GO: fabs(DotProduct(dir, m_vecDirection)), the speed's ScaleForceByDeviation), or the plain dot"""
+    out = _vpcf_block(ind, "C_INIT_SetFloatAttributeToVectorExpression",
+                      [("m_nExpression", '"VECTOR_FLOAT_EXPRESSION_DOTPRODUCT"'), ("m_vInput1", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_NORMAL)),
+                       ("m_vInput2", _xpv_cp(_X_CP_DIR)), ("m_nOutputField", str(_PF_S0)), ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"')])
+    if absolute:
+        out += _x_scalar(ind, "MAX", _xpf_float(_PF_S0), _xpf_float(_PF_S0, m_nMapType='"PF_MAP_TYPE_MULT"', m_flMultFactor=-1.0), _PF_S0)
+    return out
+
+
+def _x_launch(ind, speed_lo, speed_hi, dev_powers=0, extra=None):
+    """velocity = direction x uniform(speed_lo, speed_hi) x dev^dev_powers (_x_dev) [x extra]: put into the normal, then
+    C_INIT_VelocityFromNormal"""
+    out = _x_init_float(ind, _PF_S2, _x_rand(speed_lo, speed_hi))
+    for _ in range(dev_powers):
+        out += _x_scalar(ind, "MUL", _xpf_float(_PF_S2), _xpf_float(_PF_S0), _PF_S2)
+    if extra:
+        out += _x_scalar(ind, "MUL", _xpf_float(_PF_S2), extra, _PF_S2)
+    out += _x_vector(ind, "MUL", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_NORMAL), _xpv_float3(_PF_S2), _PF_NORMAL)
+    return out + _vpcf_block(ind, "C_INIT_VelocityFromNormal", [("m_fSpeedMin", "1.0"), ("m_fSpeedMax", "1.0"), ("m_bIgnoreDt", "false")])
+
+
+def _x_spin_init(ind, rate):
+    """roll uniform 0 .. 360 deg (CS:GO: RandomInt(0, 360) radians), roll speed uniform -rate .. rate rad/s, kept as its size (scratch 26)
+    and sign (scratch 18) for _x_spin_ops"""
+    return (_x_init_float(ind, _PF_ROLL, _x_rand(0.0, 360.0)) + _x_init_float(ind, _PF_S1, _x_rand(0.0, rate))
+            + _x_init_float(ind, _PF_S0, _x_rand(1.0, 1.0, flip=True)))
+
+
+def _x_spin_ops(ind, life_max):
+    """roll speed = sign x max(size x e^(-8 age), 0.5) every frame (CExplosionParticle::UpdateRoll), then C_OP_SpinUpdate turns the particle"""
+    return (_x_scalar(ind, "MUL", _xpf_float(_PF_S1), _xpf("PF_TYPE_PARTICLE_AGE", curve=_x_exp_curve(CSGO_EXPLOSION_SPIN_DECAY, life_max)),
+                      _PF_S2, op=True)
+            + _x_scalar(ind, "MUL", _xpf_float(_PF_S2, m_nMapType='"PF_MAP_TYPE_MAX"', compare=CSGO_EXPLOSION_SPIN_FLOOR), _xpf_float(_PF_S0),
+                        _PF_ROLLSPEED, op=True)
+            + _vpcf_block(ind, "C_OP_SpinUpdate", []))
+
+
+def _x_near_fade(ind):
+    """CSGO_EXPLOSION_NEAR_FADE every frame: alpha x clamp((depth in front of the camera - 64) / 64, 0, 1), the depth as CS:GO took it
+    (CSimpleEmitter::RenderParticles: -z in view space) = the distance to the camera x the cosine to its forward axis
+    (PF_TYPE_PARTICLE_SCREENSPACE_CAMERA_DISTANCE x .._DOT_PRODUCT, particles.dll 0x6fbb9 / 0x6fca1: the camera of the local player's view,
+    client.dll CParticleSystemQuery 0xa432a0)"""
+    lo, hi = CSGO_EXPLOSION_NEAR_FADE
+    out = _x_scalar(ind, "MUL", _xpf("PF_TYPE_PARTICLE_SCREENSPACE_CAMERA_DISTANCE"), _xpf("PF_TYPE_PARTICLE_SCREENSPACE_CAMERA_DOT_PRODUCT"),
+                    _PF_S2, op=True)
+    fade = _xpf_float(_PF_S2, m_nMapType='"PF_MAP_TYPE_REMAP"', m_flInput0=lo, m_flInput1=hi, m_flOutput0=0.0, m_flOutput1=1.0)
+    return out + _x_scalar(ind, "MUL", _xpf_float(_PF_ALPHA), fade, _PF_ALPHA, op=True)
+
+
+def _x_core_ops(ind, life_max, grow):
+    """CExplosionParticle's simulation: velocity e^(-18.42 t) but at least 32 u/s, size start -> end, alpha and colour x (1 - t)^2, spin;
+    drawn faded near the camera"""
+    sq = _x_sq_fade()
+    out = _vpcf_block(ind, "C_OP_BasicMovement", [("m_Gravity", "[ 0.0, 0.0, 0.0 ]"), ("m_fDrag", _x_lit(_drag_per_30(CSGO_EXPLOSION_DECAY)))])
+    out += _vpcf_block(ind, "C_OP_MaxVelocity", [("m_flMaxVelocity", _x_lit(100000.0)), ("m_flMinVelocity", _x_lit(CSGO_EXPLOSION_MIN_SPEED))])
+    if abs(grow - 1.0) > 1e-6:
+        out += _vpcf_block(ind, "C_OP_InterpolateRadius", [("m_flStartTime", "0.0"), ("m_flEndTime", "1.0"), ("m_flStartScale", "1.0"),
+                                                          ("m_flEndScale", _xf(grow))])
+    out += _vpcf_block(ind, "C_OP_SetFloat", [("m_InputValue", sq), ("m_nOutputField", str(_PF_ALPHA)), ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"')])
+    out += _vpcf_block(ind, "C_OP_SetVec", [("m_InputValue", _xpv("PVEC_TYPE_FLOAT_COMPONENTS", comps=[sq, sq, sq])),
+                                             ("m_nOutputField", str(_PF_COLOR)), ("m_nSetMethod", '"PARTICLE_SET_SCALE_INITIAL_VALUE"')])
+    return out + _x_spin_ops(ind, life_max) + _x_near_fade(ind) + _vpcf_block(ind, "C_OP_Decay", [])
+
+
+def _x_smoke_colour(ind):
+    """CreateCore's smoke colour: light x RandomInt(L x 127.5, L x 255) / 255, light = engine->GetLightForPoint(origin + 32 x m_vecDirection,
+    clamped to 1) and L = 0.3 r + 0.59 g + 0.11 b of it. The light: C_INIT_RandomColor tinted fully by the light at control point 16
+    (_x_dir_pre; clamped to 0..1)"""
+    out = _vpcf_block(ind, "C_INIT_RandomColor", [("m_ColorMin", "[ 255, 255, 255, 255 ]"), ("m_ColorMax", "[ 255, 255, 255, 255 ]"),
+                                                  ("m_TintMin", "[ 0, 0, 0, 0 ]"), ("m_TintMax", "[ 255, 255, 255, 255 ]"), ("m_flTintPerc", "1.0"),
+                                                  ("m_nTintCP", str(_X_CP_LIGHT)), ("m_flLightAmplification", "1.0"),
+                                                  ("m_nTintBlendMode", '"PARTICLEBLEND_DEFAULT"')])
+    out += _vpcf_block(ind, "C_INIT_SetFloatAttributeToVectorExpression",
+                       [("m_nExpression", '"VECTOR_FLOAT_EXPRESSION_DOTPRODUCT"'), ("m_vInput1", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_COLOR)),
+                        ("m_vInput2", _xpv("PVEC_TYPE_LITERAL", lit=(0.3, 0.59, 0.11))), ("m_nOutputField", str(_PF_S2)),
+                        ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"')])
+    out += _x_scalar(ind, "MUL", _xpf_float(_PF_S2), _x_rand(0.5, 1.0), _PF_S2)
+    return out + _x_vector(ind, "MUL", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_COLOR), _xpv_float3(_PF_S2), _PF_COLOR)
+
+
+def _x_grey(ind, lo, hi):
+    return _vpcf_block(ind, "C_INIT_RandomColor", [("m_ColorMin", f"[ {lo}, {lo}, {lo}, 255 ]"), ("m_ColorMax", f"[ {hi}, {hi}, {hi}, 255 ]")])
+
+
+def _x_fleck_rest(ind):
+    """CSGO_FLECK_REST_SPEED: the chip's spin stops for good once it has come to rest. Taken as: slower than 48 u/s after its first 0.25 s
+    (one thrown slowly picks up speed falling before it first lands): from then its roll speed is scaled down to 0 and stays there.
+    (CS:GO's chip also turns its spin round and quarters it at every bounce, x -0.25: no particle function here does anything on a
+    bounce but the bounce itself)"""
+    rest = CSGO_FLECK_REST_SPEED
+    slow = _xpf("PF_TYPE_PARTICLE_SPEED", m_nMapType='"PF_MAP_TYPE_REMAP"', m_flInput0=rest - 1.0, m_flInput1=rest, m_flOutput0=0.0, m_flOutput1=1.0)
+    early = _xpf("PF_TYPE_PARTICLE_AGE", curve=([(0.0, 1.0, 0.0), (0.25, 1.0, 0.0), (0.3, 0.0, 0.0)], (0.0, 0.0, 0.3, 1.0)))
+    return (_x_scalar(ind, "MAX", slow, early, _PF_S2, op=True)
+            + _vpcf_block(ind, "C_OP_SetFloat", [("m_InputValue", _xpf_float(_PF_S2)), ("m_nOutputField", str(_PF_ROLLSPEED)),
+                                                 ("m_nSetMethod", '"PARTICLE_SET_SCALE_CURRENT_VALUE"')]))
+
+
+def _explosion_texture(export_dir: Path, mats):
+    """the CS:GO material(s) of one explosion part -> (vtex, additive, overbright factor), note. Two materials (CS:GO picks one at random
+    for each particle) become a sheet of two one-frame sequences that C_INIT_RandomSequence chooses from"""
+    datas = []
+    for mt in mats:
+        vmt, _r = find_in_source1(f"materials/{mt}.vmt")
+        if not vmt:
+            raise FileNotFoundError(f"no Source1 materials/{mt}.vmt")
+        datas.append((mt, vmt, parse_vmt(Path(vmt))))
+    mt, vmt, data = datas[0]
+    shader = (data.get("shader") or "").lower()
+    add = bool(data.get("additive")) or (shader == "sprite" and SPRITE_DEFAULT_ADDITIVE and not (data.get("translucent") or data.get("alphatest")))
+    m_ob = re.search(r'"?\$overbrightfactor"?\s+"?([0-9.]+)', data.get("text") or "", re.I)
+    over = float(m_ob.group(1)) if m_ob else 1.0
+    nz = lambda d_: bool(re.search(r'"?\$ignorez"?\s+"?1', d_.get("text") or "", re.I))
+    note = ", ".join(f"{m_} ({(d_.get('shader') or '?')}{' additive' if d_.get('additive') else ''}{' ignorez' if nz(d_) else ''}, "
+                     f"{d_.get('basetexture')})" for m_, _v, d_ in datas)
+    if len(datas) == 1:
+        return (_csgo_sprite_texture(export_dir, mt), add, over), note
+    try:
+        linear = bool(re.search(r'"?\$nosrgb"?\s+"?1', Path(vmt).read_text(encoding="utf-8", errors="replace"), re.I))
+    except OSError:
+        linear = False
+    names = []
+    stem = "materials/particle/csgo_explosion/" + "_".join(posixpath.basename(m_) for m_, _v, _d in datas)
+    for i, (m_, _v, d_) in enumerate(datas):
+        vtf = resolve_vtf(d_["basetexture"]) if d_.get("basetexture") else None
+        if vtf is None:
+            raise TextureMissing(d_.get("basetexture") or m_)
+        _hdr, frames = vtf_extract_frames_rgba_cached(str(vtf))
+        w, h, rgba = frames[0]
+        rel = f"{stem}_{i}{STATIC_EXT}"
+        save_static(rgba, w, h, export_dir / rel)
+        names.append(posixpath.basename(rel))
+    mks_rel = f"{stem}.mks"
+    (export_dir / mks_rel).parent.mkdir(parents=True, exist_ok=True)
+    _write_if_changed(export_dir / mks_rel, "".join(f"sequence {i}\nloop\nframe {n_} 1\n" for i, n_ in enumerate(names)))
+    vtex_rel = os.path.splitext(mks_rel)[0] + ("_particle_linear.vtex" if linear else "_particle.vtex")
+    write_simple_vtex(export_dir / vtex_rel, mks_rel, linear=linear)
+    return (vtex_rel, add, over), note + " (one picked at random for each particle)"
+
+
+def _explosion_glare_body(tex):
+    """CS:GO's screen glare, the same for every magnitude (CExplosionOverlay, a CWarpOverlay; C_TEExplosion::PostDataUpdate 0x107b3200 made
+    it unless TE flag 0x40, spawnflag 4, or the origin was in water). CWarpOverlay::Draw drew sun/overlay CSGO_GLARE_LIFE seconds when the
+    explosion was within 40 degrees of the view's middle, as a quad CSGO_GLARE_DISTANCE units in front of the camera towards it: with
+    f = clamp((cos - cos 40) / (1 - cos 40), 0, 1), half size = (CSGO_GLARE_SIZE + 16 t) x lerp(150, 70, f), colour = (1, 0.9, 0.7) x
+    (1 - t / 0.1) x f x visibility. Here one sprite at the origin, as large on screen: radius = distance to the camera x size x lerp(1.5,
+    0.7, f) (a card facing the screen at the origin covers what CS:GO's quad did across the line to it, cos of the angle less along it);
+    size from the mean of the two sides (2:1 at the start, close to 1:1 after 20 ms while it is still dark). The colour takes the same
+    factors (CS:GO's alpha stayed 1); the visibility is C_OP_RemapTransformVisibilityToScalar on control point 0 (particles.dll 0x1cba80 ->
+    client.dll CParticleSystemQuery 0xa43840 -> 0xaf6570: 1 when a line from the local player's eyes to the origin meets nothing that
+    blocks line of sight, layer blocklos, the player himself left out, else 0; CS:GO counted how much of a small quad at the origin was
+    on the screen and not hidden in the depth buffer), x min(1, t / CSGO_GLARE_FADE_IN) for the way CS:GO's visibility rose from 0 (its one frame wait for the
+    query left out). Drawn over everything (CS:GO's quad was 100 units away: sun/overlay's $ignorez decided whether nearer geometry cut
+    it) and not fogged. Black and clear until its first frame's operators have run"""
+    ind = "\t\t"
+    c0, (m0, m1), life = CSGO_GLARE_CONE, CSGO_GLARE_SIZE_MUL, CSGO_GLARE_LIFE
+    s0 = sum(CSGO_GLARE_SIZE) / 2.0
+    remap = lambda ptype, i0, i1, o0, o1: _xpf(ptype, m_nMapType='"PF_MAP_TYPE_REMAP"', m_flInput0=i0, m_flInput1=i1, m_flOutput0=o0, m_flOutput1=o1)
+    dot_t = "PF_TYPE_PARTICLE_SCREENSPACE_CAMERA_DOT_PRODUCT"
+
+    def setf(field, pf, method="PARTICLE_SET_REPLACE_VALUE"):
+        return _vpcf_block(ind, "C_OP_SetFloat", [("m_InputValue", pf), ("m_nOutputField", str(field)), ("m_nSetMethod", f'"{method}"')])
+    init = _vpcf_block(ind, "C_INIT_CreateWithinSphereTransform", []) + _x_init_float(ind, _PF_LIFE, _x_lit(life))
+    init += _x_init_float(ind, _PF_ALPHA, _x_lit(0.0))
+    ops = setf(_PF_S0, remap(dot_t, c0, 1.0, 0.0, 1.0))
+    ops += _vpcf_block(ind, "C_OP_RemapTransformVisibilityToScalar", [
+        ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"'), ("m_TransformInput", ["{", '\tm_nType = "PT_TYPE_CONTROL_POINT"', "\tm_nControlPoint = 0", "}"]),
+        ("m_nFieldOutput", str(_PF_S1)), ("m_flInputMin", "0.0"), ("m_flInputMax", "1.0"), ("m_flOutputMin", "0.0"), ("m_flOutputMax", "1.0")])
+    ops += _x_scalar(ind, "MUL", _xpf_float(_PF_S0), _xpf_float(_PF_S1), _PF_S2, op=True)
+    ops += setf(_PF_S2, remap("PF_TYPE_PARTICLE_AGE_NORMALIZED", 0.0, 1.0, 1.0, 0.0), "PARTICLE_SET_SCALE_CURRENT_VALUE")
+    ops += setf(_PF_S2, remap("PF_TYPE_PARTICLE_AGE", 0.0, CSGO_GLARE_FADE_IN, 0.0, 1.0), "PARTICLE_SET_SCALE_CURRENT_VALUE")
+    col = [_xpf_float(_PF_S2, m_nMapType='"PF_MAP_TYPE_MULT"', m_flMultFactor=c) for c in CSGO_GLARE_COLOUR]
+    ops += _vpcf_block(ind, "C_OP_SetVec", [("m_InputValue", _xpv("PVEC_TYPE_FLOAT_COMPONENTS", comps=col)), ("m_nOutputField", str(_PF_COLOR)),
+                                            ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"')])
+    ops += setf(_PF_ALPHA, _x_lit(1.0))
+    ops += setf(_PF_RADIUS, _xpf("PF_TYPE_PARTICLE_SCREENSPACE_CAMERA_DISTANCE"))
+    ops += setf(_PF_RADIUS, remap("PF_TYPE_PARTICLE_AGE", 0.0, life, s0, s0 + CSGO_GLARE_GROW * life), "PARTICLE_SET_SCALE_CURRENT_VALUE")
+    ops += setf(_PF_RADIUS, remap(dot_t, c0, 1.0, m0 / CSGO_GLARE_DISTANCE, m1 / CSGO_GLARE_DISTANCE), "PARTICLE_SET_SCALE_CURRENT_VALUE")
+    ops += _vpcf_block(ind, "C_OP_Decay", [])
+    rend = _x_renderer(ind, tex, extra=[("m_bDisableZBuffering", "true"), ("m_nFogType", '"PARTICLE_FOG_DISABLED"')])
+    return _vpcf_system(1, [0, 0, 0, 255], 1.0, rend, _x_emit(ind, 1), init, ops)
+
+
+def _explosion_part_body(part, tex, mag):
+    """one part of CS:GO's explosion (C_BaseExplosionEffect::CreateCore / CreateDebris, client.dll) for an explosion of magnitude mag ->
+    the .vpcf text. D = m_vecDirection (_x_dir_pre), s = spread"""
+    if part == "glare":
+        return _explosion_glare_body(tex)
+    ind = "\t\t"
+    s = CSGO_EXPLOSION_SPREAD
+    pre = _x_dir_pre(mag, light=part.startswith("smoke"))
+    if part in ("smoke_fill", "smoke_core", "smoke_ring"):
+        # Smoke, particle/particle_noisesphere (g_Mat_DustPuff[1]), lit at origin + 32 D; not drawn with TE_EXPLFLAG_NOFIREBALLSMOKE:
+        #   fill:  4, at the origin, 2-3 s, dir = norm(rand(-s, s) + D x rand(1, 6)), speed rand(1, 750) x 2 x s x |dir.D|, size 72 -> 144, spin +-2
+        #   core:  8, origin + rand(-16, 16), 0.5-1 s, same dir, speed rand(1, 2000) x 2 x s x |dir.D|, size rand(32, 64) -> x2, spin +-8
+        #   ring: 32, flat round the origin at (n + 1) x 360 / 32 deg, rand(8, 16) out + rand(-4, 4), 0.5-1.5 s, outward rand(500, 2000) x 2 x s,
+        #         size rand(16, 32) -> x4, spin +-8
+        if part == "smoke_ring":
+            a = 2.0 * math.pi / 32.0
+            cos_k = ([(n, math.cos((n + 1) * a), -a * math.sin((n + 1) * a)) for n in range(32)], (0.0, -1.0, 31.0, 1.0))
+            sin_k = ([(n, math.sin((n + 1) * a), a * math.cos((n + 1) * a)) for n in range(32)], (0.0, -1.0, 31.0, 1.0))
+            ring = [_xpf("PF_TYPE_PARTICLE_NUMBER", curve=cos_k), _xpf("PF_TYPE_PARTICLE_NUMBER", curve=sin_k), _x_lit(0.0)]
+            init = _vpcf_block(ind, "C_INIT_CreateWithinSphereTransform", [])
+            init += _x_init_vec(ind, _PF_NORMAL, _xpv("PVEC_TYPE_FLOAT_COMPONENTS", comps=ring))
+            init += _x_init_float(ind, _PF_S2, _x_rand(8.0, 16.0))
+            init += _x_vector(ind, "MUL", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_NORMAL), _xpv_float3(_PF_S2), _PF_SVEC)
+            init += _vpcf_block(ind, "C_INIT_PositionOffset", [("m_OffsetMin", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_SVEC)),
+                                                               ("m_OffsetMax", _xpv("PVEC_TYPE_PARTICLE_VECTOR", attr=_PF_SVEC)), ("m_bLocalCoords", "false")])
+            init += _vpcf_block(ind, "C_INIT_PositionOffset", [("m_OffsetMin", _xpv("PVEC_TYPE_LITERAL", lit=(-4, -4, -4))),
+                                                               ("m_OffsetMax", _xpv("PVEC_TYPE_LITERAL", lit=(4, 4, 4))), ("m_bLocalCoords", "false")])
+            n, life, size, grow, spin = 32, (0.5, 1.5), (16.0, 32.0), 4.0, 8.0
+        elif part == "smoke_core":
+            init = _x_box(ind, (-16, -16, -16), (16, 16, 16))
+            n, life, size, grow, spin = 8, (0.5, 1.0), (32.0, 64.0), 2.0, 8.0
+        else:
+            init = _vpcf_block(ind, "C_INIT_CreateWithinSphereTransform", [])
+            n, life, size, grow, spin = 4, (2.0, 3.0), (72.0, 72.0), 2.0, 2.0
+        init += _x_init_float(ind, _PF_LIFE, _x_rand(*life)) + _x_init_float(ind, _PF_RADIUS, _x_rand(*size)) + _x_smoke_colour(ind)
+        if part == "smoke_ring":
+            init += _x_launch(ind, 500.0 * 2 * s, 2000.0 * 2 * s)
+        else:
+            init += _x_direction(ind, (-s, -s, -s), (s, s, s), d_rand=(1.0, 6.0)) + _x_dev(ind)
+            init += _x_launch(ind, 1.0 * 2 * s, (750.0 if part == "smoke_fill" else 2000.0) * 2 * s, 1)
+        init += _x_spin_init(ind, spin)
+        return _vpcf_system(n, [255, 255, 255, 255], size[0], _x_renderer(ind, tex), _x_emit(ind, n), init, _x_core_ops(ind, life[1], grow), pre)
+    if part == "embers":
+        # 16 embers, effects/fire_embers1 or 2: origin + rand(-32, 32), 2-3 s, dir = norm(rand(-2s, 2s) + D), vdev = s x |dir.D|,
+        # speed rand(1, 400) x 8 x vdev^2, size rand(8, 16) x vdev, 4 .. 32, not growing, grey rand(192, 255), spin +-8
+        init = _x_box(ind, (-32, -32, -32), (32, 32, 32)) + _x_init_float(ind, _PF_LIFE, _x_rand(2.0, 3.0)) + _x_grey(ind, 192, 255)
+        init += _x_direction(ind, (-2 * s, -2 * s, -2 * s), (2 * s, 2 * s, 2 * s)) + _x_dev(ind)
+        init += _x_scalar(ind, "MUL", _x_rand(8.0 * s, 16.0 * s), _xpf_float(_PF_S0), _PF_RADIUS)
+        init += _x_scalar(ind, "MAX", _xpf_float(_PF_RADIUS), _x_lit(4.0), _PF_RADIUS)
+        init += _x_launch(ind, 1.0 * 8 * s * s, 400.0 * 8 * s * s, 2) + _x_spin_init(ind, 8.0)
+        init += _vpcf_block(ind, "C_INIT_RandomSequence", [("m_nSequenceMin", "0"), ("m_nSequenceMax", "1")])
+        return _vpcf_system(16, [255, 255, 255, 255], 4.0, _x_renderer(ind, tex), _x_emit(ind, 16), init, _x_core_ops(ind, 3.0, 1.0), pre)
+    if part == "fireballs":
+        # 32 fireballs, effects/fire_cloud2: origin + rand(-48, 48), 0.2-0.4 s, dir = norm(rand(-0.75 s, 0.75 s) + D), vdev = s x dir.D,
+        # speed rand(400, 800) x 8 x vdev^2, size rand(32, 85) x vdev, at least 32, -> x1.5, grey rand(128, 255), spin +-16
+        init = _x_box(ind, (-48, -48, -48), (48, 48, 48)) + _x_init_float(ind, _PF_LIFE, _x_rand(0.2, 0.4)) + _x_grey(ind, 128, 255)
+        init += _x_direction(ind, (-0.75 * s, -0.75 * s, -0.75 * s), (0.75 * s, 0.75 * s, 0.75 * s)) + _x_dev(ind, absolute=False)
+        init += _x_scalar(ind, "MUL", _x_rand(32.0 * s, 85.0 * s), _xpf_float(_PF_S0), _PF_RADIUS)
+        init += _x_scalar(ind, "MAX", _xpf_float(_PF_RADIUS), _x_lit(32.0), _PF_RADIUS)
+        init += _x_launch(ind, 400.0 * 8 * s * s, 800.0 * 8 * s * s, 2) + _x_spin_init(ind, 16.0)
+        return _vpcf_system(32, [255, 255, 255, 255], 32.0, _x_renderer(ind, tex), _x_emit(ind, 32), init, _x_core_ops(ind, 0.4, 1.5), pre)
+    if part == "sparks":
+        # 8-16 sparks (CTrailParticles, effects/fire_cloud2), not drawn with TE_EXPLFLAG_NOPARTICLES: at the origin, 0.1-0.15 s,
+        # dir = norm(rand(-1, 1) + D), speed rand(1500, 2500), gravity 200, velocity x (1 - 8 dt) a frame, width rand(2, 16),
+        # length rand(0.05, 0.1) x (1 - t) seconds of velocity, white, no fade
+        init = _vpcf_block(ind, "C_INIT_CreateWithinSphereTransform", []) + _x_init_float(ind, _PF_LIFE, _x_rand(0.1, 0.15))
+        init += _x_init_float(ind, _PF_RADIUS, _x_rand(1.0, 8.0)) + _x_init_float(ind, _PF_TRAIL, _x_rand(0.05, 0.1))
+        init += _x_direction(ind, (-1, -1, -1), (1, 1, 1)) + _x_launch(ind, 1500.0, 2500.0)
+        shrink = _xpf("PF_TYPE_PARTICLE_AGE_NORMALIZED", m_nMapType='"PF_MAP_TYPE_REMAP"', m_flInput0=0.0, m_flInput1=1.0, m_flOutput0=1.0, m_flOutput1=0.0)
+        ops = _vpcf_block(ind, "C_OP_BasicMovement", [("m_Gravity", f"[ 0.0, 0.0, {_xf(-CSGO_SPARK_GRAVITY)} ]"),
+                                                      ("m_fDrag", _x_lit(_drag_per_30(CSGO_SPARK_DAMPEN)))])
+        ops += _vpcf_block(ind, "C_OP_SetFloat", [("m_InputValue", shrink), ("m_nOutputField", str(_PF_TRAIL)),
+                                                  ("m_nSetMethod", '"PARTICLE_SET_SCALE_INITIAL_VALUE"')])
+        ops += _vpcf_block(ind, "C_OP_Decay", [])
+        return _vpcf_system(16, [255, 255, 255, 255], 4.0, _x_renderer(ind, tex, trails=True), _x_emit(ind, 8, 16), init, ops, pre)
+    if part == "flecks":
+        # 16-32 chips (CFleckParticles, effects/fleck_cement1 or 2): origin + D x 16 + rand(-8, 8), 3 s, size RandomInt(1, 3),
+        # dir = norm(D + rand(-1, 1)), speed rand(64, 256) x (4 - size) x 8 x (0.8 x |dir.D|)^2, gravity 800, bounce, roll rand(0, 360),
+        # roll speed rand(0, 360) rad/s until it comes to rest, grey min(1, 0.25 x rand(0.5, 1.5)) x 255, alpha 1 - t
+        init = _x_box(ind, (-8, -8, -8), (8, 8, 8))
+        init += _vpcf_block(ind, "C_INIT_PositionOffset", [("m_OffsetMin", _xpv_cp(_X_CP_DIR, 16.0)), ("m_OffsetMax", _xpv_cp(_X_CP_DIR, 16.0)),
+                                                           ("m_bLocalCoords", "false")])
+        init += _x_init_float(ind, _PF_LIFE, _x_lit(3.0)) + _x_grey(ind, 32, 96)
+        init += _x_init_float(ind, _PF_RADIUS, _x_rand(1.0, 3.999))
+        init += _x_scalar(ind, "ADD", _xpf_float(_PF_RADIUS, m_nMapType='"PF_MAP_TYPE_ROUND"', m_nRoundType='"PF_ROUND_TYPE_FLOOR"'), _x_lit(0.0), _PF_RADIUS)
+        init += _x_scalar(ind, "SUB", _x_lit(4.0), _xpf_float(_PF_RADIUS), _PF_S1)
+        init += _x_direction(ind, (-1, -1, -1), (1, 1, 1)) + _x_dev(ind, absolute=False)
+        init += _x_launch(ind, 64.0 * 8 * 0.64, 256.0 * 8 * 0.64, 2, extra=_xpf_float(_PF_S1))
+        init += _x_init_float(ind, _PF_ROLL, _x_rand(0.0, 360.0)) + _x_init_float(ind, _PF_ROLLSPEED, _x_rand(0.0, math.degrees(360.0)))
+        init += _vpcf_block(ind, "C_INIT_RandomSequence", [("m_nSequenceMin", "0"), ("m_nSequenceMax", "1")])
+        fade = _xpf("PF_TYPE_PARTICLE_AGE_NORMALIZED", m_nMapType='"PF_MAP_TYPE_REMAP"', m_flInput0=0.0, m_flInput1=1.0, m_flOutput0=1.0, m_flOutput1=0.0)
+        ops = _vpcf_block(ind, "C_OP_BasicMovement", [("m_Gravity", f"[ 0.0, 0.0, {_xf(-CSGO_FLECK_GRAVITY)} ]")])
+        ops += _vpcf_block(ind, "C_OP_WorldTraceConstraint", [("m_nCollisionMode", '"COLLISION_MODE_PER_PARTICLE_TRACE"'),
+                                                              ("m_flBounceAmount", _x_lit(CSGO_FLECK_BOUNCE)), ("m_flSlideAmount", _x_lit(0.0)),
+                                                              ("m_bDecayBounce", "true")])
+        ops += _x_fleck_rest(ind)
+        ops += _vpcf_block(ind, "C_OP_SpinUpdate", [])
+        ops += _vpcf_block(ind, "C_OP_SetFloat", [("m_InputValue", fade), ("m_nOutputField", str(_PF_ALPHA)), ("m_nSetMethod", '"PARTICLE_SET_REPLACE_VALUE"')])
+        ops += _vpcf_block(ind, "C_OP_Decay", [])
+        return _vpcf_system(32, [255, 255, 255, 255], 2.0, _x_renderer(ind, tex), _x_emit(ind, 16, 32), init, ops, pre)
+    raise ValueError(part)
+
+
+_EXPLOSION_PART_TEX = {"smoke_fill": "smoke", "smoke_core": "smoke", "smoke_ring": "smoke", "embers": "embers", "fireballs": "fire",
+                       "sparks": "fire", "flecks": "flecks", "glare": "glare"}
+
+
+def make_explosion_particle(export_dir: Path, nofireball: bool, nosmoke: bool, nodebris: bool, mag: int, cache: dict, ice: bool = False):
+    """the parts CS:GO drew for these flags and this magnitude (the length of the traces that aim them) -> (.vpcf or "", note): a parent
+    with a child per part, or the glare's own .vpcf when that is all (an ice explosion). "" and "no part could be made" when none of the
+    explosion's own parts could be made, whether the glare could or not. cache: textures and parts made so far, shared by the run's maps"""
+    if ice:
+        parts = []                                    # C_BaseExplosionEffect::Create: an ice explosion plays its sound and nothing else
+    else:
+        parts = ([] if nofireball else ([] if nosmoke else ["smoke_fill", "smoke_core", "smoke_ring"]) + ["embers", "fireballs"])
+        parts += [] if nodebris else ["sparks", "flecks"]
+    want = parts + ([] if nofireball else ["glare"])  # C_TEExplosion::PostDataUpdate: the glare unless TE flag 0x40 (spawnflag 4), ice too
+    have, missing = [], []
+    for p in want:
+        key = (p, 0 if p == "glare" else mag)
+        if key not in cache:
+            tkey = ("texture", _EXPLOSION_PART_TEX[p])
+            if tkey not in cache:
+                try:
+                    cache[tkey] = _explosion_texture(export_dir, _EXPLOSION_MATERIALS[_EXPLOSION_PART_TEX[p]])
+                except Exception as ex:
+                    cache[tkey] = (None, f"{type(ex).__name__}: {ex}")
+            tex, note = cache[tkey]
+            if tex is None:
+                cache[key] = (None, note)
+            else:
+                rel = "particles/explosion/csgo_explosion_glare.vpcf" if p == "glare" else f"particles/explosion/csgo_explosion_{p}_m{mag}.vpcf"
+                _write_particle(export_dir, rel, _explosion_part_body(p, tex, mag), tex[0])
+                cache[key] = (rel, note)
+        (have if cache[key][0] else missing).append(p)
+    made = lambda p: cache[(p, 0 if p == "glare" else mag)]
+    if parts and not [p for p in have if p != "glare"]:
+        return "", "no part could be made: " + "; ".join(f"{p}: {made(p)[1]}" for p in missing)
+    if not have:
+        return "", ("nothing CS:GO drew" if not want else f"glare not made ({made('glare')[1]})")
+    if have == ["glare"]:
+        return made("glare")[0], "glare"
+    suffix = ("_nofireball" if nofireball else "_nosmoke" if nosmoke else "") + ("_nodebris" if nodebris else "")
+    rel = f"particles/explosion/csgo_explosion{suffix}_m{mag}.vpcf"
+    body = VPCF66_HEADER + ("{\n\t_class = \"CParticleSystemDefinition\"\n\tm_nBehaviorVersion = 12\n\tm_nMaxParticles = 1\n\tm_Children =\n\t[\n"
+                            + "".join(f"\t\t{{\n\t\t\tm_ChildRef = resource:\"{made(p)[0]}\"\n\t\t}},\n" for p in have) + "\t]\n}\n")
+    _write_particle(export_dir, rel, body)
+    return rel, ", ".join(have) + (f"; missing: {', '.join(missing)}" if missing else "")
+
+
+def convert_explosions(vmap_paths, export_dir: Path):
+    """ENV_EXPLOSION_PARTICLE: see the setting. Rerun-safe (the CS:GO spawnflags it reads are not changed, spawnflag 128 is set from 1024
+    every run, and the keys it writes are the same every run). -> log lines"""
+    out, total, cache = [], 0, {}
+    for vp in vmap_paths:
+        vn = os.path.basename(str(vp))
+        try:
+            m = _open_map(vp)
+        except Exception as ex:
+            out.append(f"# {vn}: cannot read ({ex})")
+            continue
+        rows, changed = [], 0
+        for e in list(m.by_class("env_explosion")):
+            sf = int(_num(m.P(e, "spawnflags", "0") or "0", 0))
+            mag = max(0, int(_num(m.P(e, "iMagnitude", "0") or "0", 0)))     # CS:GO reads it as an integer (atoi)
+            who = f"{m.name(e) or '(unnamed)'} at {' '.join('%g' % round(v) for v in m.origin(e))} (spawnflags {sf}, magnitude {mag})"
+            # the 0.1 s light: CS2's client makes CS:GO's own unless spawnflag 128, which CS:GO used for "random orientation" (its client
+            # never reads that); CS:GO's "no light" is 1024
+            sf_cs2 = (sf & ~CS2_NO_DLIGHT) | (CS2_NO_DLIGHT if sf & CSGO_NO_DLIGHT else 0)
+            light = "no dynamic light (spawnflag 1024)" if sf & CSGO_NO_DLIGHT else "dynamic light"
+            want = {"spawnflags": str(sf_cs2)} if sf_cs2 != sf else {}
+            ice = bool(sf & 0x8000)                               # CS:GO's ice explosion: its sound (C_BaseExplosionEffect::Create) and the glare
+            rel, note = make_explosion_particle(export_dir, bool(sf & 4), bool(sf & 256), bool(sf & 512), mag, cache, ice=ice)
+            sound = CSGO_EXPLOSION_ICE_SOUND if ice else CSGO_EXPLOSION_SOUND
+            if ice:
+                note = f"CS:GO ice explosion (spawnflag 32768): {note or 'no effect'}"
+            if not rel and "could be made" in note:
+                row = f"KEPT\t{who}\t{note}: its effect left as it was; {light}"
+            else:
+                want.update({"explosion_type": "custom", "explosion_custom_effect": rel, "explosion_custom_sound": sound})
+                row = f"SET\t{who}\t{rel or '(no effect)'}: {note}; sound {sound}; {light}"
+                total += 1
+            if any((m.P(e, k, "") or "") != v for k, v in want.items()):
+                for k, v in want.items():
+                    m.setp(e, k, v)
+                changed += 1
+            rows.append(row)
+        if not changed:
+            _keep_map(m, vp)
+        else:
+            try:
+                _save_map(m, vp, "explosions")
+            except OSError as ex:
+                out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
+                continue
+        out += ([f"# {vn}"] + rows) if rows else []
+    for key, (rel, note) in sorted((k, v) for k, v in cache.items() if k[0] != "texture"):
+        which = "every magnitude" if key[0] == "glare" else f"magnitude {key[1]}"
+        out.append(f"PART\t{key[0]} ({which})\t{rel or 'NOT MADE'}\t{note}")
+    out.insert(0, f"# env_explosion given CS:GO's explosion effect: {total}")
     return out
 
 
@@ -9118,11 +10170,308 @@ def add_overlap_collision_pairs(vmap_paths):
     return out
 
 
-def add_rider_decks(vmap_paths):
-    """PHYSBOX_RIDER_DECK: see the setting. Rerun-safe (the deck is found again by its name). -> log lines"""
+def _convex_solid_polys(N, D):
+    """the faces of the convex solid {x: N x <= D}: one (k, 3) polygon per plane, wound counter-clockwise seen from outside (empty where a
+    plane has no face)"""
+    import numpy as np
+    polys = []
+    for i in range(len(N)):
+        n, d = N[i], D[i]
+        a = np.array([1.0, 0, 0]) if abs(n[0]) < 0.9 else np.array([0, 1.0, 0])
+        u = _cross3(n, a); u /= np.linalg.norm(u); v = _cross3(n, u)
+        o, R = n * d, 262144.0
+        P = np.array([o + R * (u + v), o + R * (u - v), o + R * (-u - v), o + R * (-u + v)])
+        for j in range(len(N)):
+            if j == i or len(P) < 3:
+                continue
+            s_ = P @ N[j] - D[j]
+            q = []
+            for k in range(len(P)):
+                A, B, sa, sb = P[k], P[(k + 1) % len(P)], s_[k], s_[(k + 1) % len(P)]
+                if sa <= 1e-6:
+                    q.append(A)
+                if (sa < -1e-6 and sb > 1e-6) or (sb < -1e-6 and sa > 1e-6):
+                    q.append(A + (B - A) * (sa / (sa - sb)))
+            P = np.array(q) if q else np.zeros((0, 3))
+        if len(P) >= 3 and np.linalg.norm(_poly_normal_sum(P)) / 2 > 1e-3:
+            polys.append(P if _poly_normal_sum(P) @ n >= 0 else P[::-1])
+        else:
+            polys.append(np.zeros((0, 3)))
+    return polys
+
+
+_EMBED_SPAWNS = ("info_player_terrorist", "info_player_counterterrorist", "info_player_start", "info_player_deathmatch")
+# brushes of only these never held a player in CS:GO (the rest did: solid ones, clips, tools/toolsinvisible, sky)
+_EMBED_OPEN = {"tools/toolsnpcclip", "tools/toolstrigger", "tools/toolsinvisibleladder", "tools/toolsblockbullets", "tools/toolsblock_los",
+               "tools/toolshint", "tools/toolsskip", "tools/toolsareaportal", "tools/toolsoccluder", "tools/toolsfog", "tools/toolsblocklight",
+               "tools/toolsorigin", "tools/toolsgrenadeclip", "tools/toolsdroneclip"}
+
+
+def solidify_embedded_destinations(vmap_paths, vmf_path):
+    """EMBEDDED_DEST_SOLID: see the setting. Rerun-safe: the clip meshes are found again by what they are (world meshes of player clip with
+    Physics Type convex_single) and compared with what the .vmf asks for. -> log lines"""
+    import numpy as np
+    dmx = _bundled_vmapedit()[1]
+    clip = "materials/tools/toolsplayerclip.vmat"
+    out = []
+    try:
+        _w, ents = _vi_parse_vmf(vmf_path)
+        brushes = _vmf_brush_polys(vmf_path, classes=("func_detail",))
+    except Exception as ex:
+        return [f"# embedded destinations: cannot read {os.path.basename(str(vmf_path))} ({ex})"]
+    targets = set()
+    for e in ents:
+        kd = {k.lower(): v for k, v in e["kv"]}
+        if (kd.get("classname") or "").lower() == "trigger_teleport" and kd.get("target"):
+            targets.add(kd["target"].strip().lower())
+        for _o, raw in e["conns"]:
+            pr = raw.split("\x1b") if "\x1b" in raw else raw.split(",")
+            if len(pr) >= 3 and pr[1].strip().lower() == "addoutput" and pr[2].strip().lower().startswith("target "):
+                targets.add(pr[2].strip()[7:].strip().lower())
+    places = []                                  # (class, name, origin)
+    for e in ents:
+        kd = {k.lower(): v for k, v in e["kv"]}
+        c, nm = (kd.get("classname") or "").lower(), (kd.get("targetname") or "").strip()
+        if e["has_solid"] or e["hidden"] or not kd.get("origin"):
+            continue
+        if not (c == "info_teleport_destination" or c in _EMBED_SPAWNS or (nm and nm.lower() in targets)
+                or (c == "point_teleport" and (kd.get("target") or "").strip().startswith("!"))):
+            continue
+        try:
+            o = np.array([float(v) for v in kd["origin"].split()[:3]])
+        except ValueError:
+            continue
+        if len(o) == 3:
+            places.append((c, nm, o))
+    need = []                                    # dict(N, D (inset), lo, hi, who, cls, mats)
+    if places:
+        C = np.array([pl[2] for pl in places]) + np.array([0.0, 0.0, 36.0])     # the middle of a standing player there
+        for b in brushes:
+            if b["cls"] not in ("world", "func_detail") or b["disp"]:
+                continue
+            mats = [x["mat"] for x in b["sides"]]
+            if all(m_ in _EMBED_OPEN for m_ in mats) or any(_fr_water(m_) for m_ in mats):
+                continue
+            idx = np.nonzero(np.all((C >= b["lo"] + EMBEDDED_DEST_DEPTH) & (C <= b["hi"] - EMBEDDED_DEST_DEPTH), axis=1))[0]
+            if not len(idx):
+                continue
+            deep = [i for i in idx if float((b["N"] @ C[i] - b["D"]).max()) < -EMBEDDED_DEST_DEPTH]
+            if not deep:
+                continue
+            N, D = np.asarray(b["N"], float), np.asarray(b["D"], float) - EMBEDDED_DEST_INSET
+            polys = [P for P in _convex_solid_polys(N, D) if len(P) >= 3]
+            if len(polys) < 4:
+                continue
+            V = np.concatenate(polys)
+            need.append(dict(polys=polys, lo=V.min(0), hi=V.max(0), cls=b["cls"], blo=np.asarray(b["lo"], float), bhi=np.asarray(b["hi"], float),
+                             who=[f"{places[i][0]} {places[i][1] or '(unnamed)'} at {places[i][2][0]:g} {places[i][2][1]:g} {places[i][2][2]:g}" for i in deep],
+                             pts=[places[i][2] for i in deep],
+                             mats=sorted({m_.split('/')[-1] for m_ in mats if not m_.startswith('tools/')}) or sorted({m_.split('/')[-1] for m_ in mats})))
+    total = 0
+    left = list(range(len(need)))
+    for vi, vp in enumerate(vmap_paths):
+        vn = os.path.basename(str(vp))
+        try:
+            m = _open_map(vp)
+        except Exception as ex:
+            out.append(f"# {vn}: cannot read ({ex})")
+            continue
+        par = {n: p_ for n, p_ in m.walk()}
+
+        def in_world(n):
+            p_ = par.get(n)
+            while p_ is not None:
+                if m.type(p_) == b"CMapEntity":
+                    return False
+                p_ = par.get(p_)
+            return True
+        mine = []                                # the clip meshes of earlier runs
+        for n in par:
+            if m.type(n) != b"CMapMesh" or (m.g(n, b"physicsType", b"default") or b"").lower() != b"convex_single" or not in_world(n):
+                continue
+            md = m.g(n, b"meshData")
+            if md is not None and [x.decode("utf-8", "replace").lower() for x in m.g(md, b"materials") or []] == [clip]:
+                bb = m.bounds(n)
+                if bb:
+                    mine.append((n, np.array(bb[0], float), np.array(bb[1], float)))
+        # the hulls this map is to hold: those whose place is one of its entities (the first map takes any that are in none)
+        org = [np.array(m.origin(e), float) for e in m.entities()
+               if m.cls(e).lower() in ("info_teleport_destination", "point_teleport", "info_target") + _EMBED_SPAWNS]
+        here = [k for k in left if any(any(float(np.abs(o - q).max()) < 1.0 for o in org) for q in need[k]["pts"])]
+        if vi == len(vmap_paths) - 1:
+            here = list(left)
+        left = [k for k in left if k not in here]
+        rows, changed, cache = [], False, {}
+        keep = set()
+        for k in here:
+            h = need[k]
+            got = next((x for x in mine if x[0] not in keep and float(np.abs(x[1] - h["lo"]).max()) < 0.6 and float(np.abs(x[2] - h["hi"]).max()) < 0.6), None)
+            where = f"{h['cls']} brush {' '.join('%g' % v for v in np.round(h['blo']))} .. {' '.join('%g' % v for v in np.round(h['bhi']))} ({', '.join(h['mats'][:3])})"
+            if got is not None:
+                keep.add(got[0])
+                rows.append(f"KEPT\t{where}\tsolid to players all the way through, for {'; '.join(h['who'])}")
+                total += 1
+                continue
+            faces = []
+            for P in h["polys"]:
+                n_ = _poly_normal_sum(P); n_ = n_ / np.linalg.norm(n_)
+                a_ = np.array([1.0, 0, 0]) if abs(n_[0]) < 0.9 else np.array([0, 1.0, 0])
+                u_ = _cross3(n_, a_); u_ /= np.linalg.norm(u_); v_ = _cross3(n_, u_)
+                faces.append((P, clip, dict(ua=list(u_) + [0.0], us=0.25, va=list(v_) + [0.0], vs=0.25)))
+            node, why = _mesh_from_faces(m, dmx, faces, cache)
+            if node is None:
+                rows.append(f"FAILED\t{where}\tno clip mesh could be built ({why}); {'; '.join(h['who'])} is inside it and falls through it in CS2")
+                continue
+            dmx.set_(m.E[node], b"physicsType", dmx.T_STR, b"convex_single")
+            a_ = dmx.geta(m.E[node], b"visexclude")
+            if a_ is not None:
+                a_[2] = True
+            else:
+                dmx.set_(m.E[node], b"visexclude", dmx.T_BOOL, True)
+            dmx.geta(m.E[m.world], b"children")[2].append(node)
+            changed = True
+            total += 1
+            rows.append(f"SOLID\t{where}\ta player clip mesh of its shape with Physics Type convex_single added: a player put inside it stays there, as in CS:GO"
+                        f"\tfor {'; '.join(h['who'])}")
+        for n, _lo, _hi in mine:
+            if n not in keep:
+                m.remove_node(n)
+                changed = True
+                rows.append(f"REMOVED\tclip mesh {' '.join('%g' % v for v in np.round(_lo))} .. {' '.join('%g' % v for v in np.round(_hi))}\tnothing is teleported into that brush any more")
+        if changed:
+            try:
+                _save_map(m, vp, "embedded_destinations")
+            except OSError as ex:
+                out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
+                continue
+        else:
+            _keep_map(m, vp)
+        if rows:
+            out += [f"# {vn}"] + rows
+    out.insert(0, f"# teleport destinations / spawn points inside a solid brush: {total} brush(es) made solid to players all the way through")
+    return out
+
+
+def mixed_entity_collision(vmap_paths):
+    """ENTITY_MIXED_COLLISION: see the setting. Rerun-safe. -> log lines"""
+    dmx = _bundled_vmapedit()[1]
+    nodraw = "materials/tools/toolsnodraw.vmat"
+    out, total = [], 0
+
+    def kind(names):
+        """'plain' (no tool material but toolsnodraw), 'clip' (every other face a tool material), None (a mesh that mixes them, or empty)"""
+        mats = {(x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")).lower() for x in names} - {""}
+        tools = {x for x in mats if x.startswith("materials/tools/") and x != nodraw}
+        if not mats:
+            return None
+        return "plain" if not tools else ("clip" if tools == mats - {nodraw} else None)
+    for vp in vmap_paths:
+        vn = os.path.basename(str(vp))
+        try:
+            m = _open_map(vp)
+        except Exception as ex:
+            out.append(f"# {vn}: cannot read ({ex})")
+            continue
+        rows, changed = [], False
+        for e in m.entities():
+            if m.cls(e).startswith("trigger_"):
+                continue
+            solid = [c for c in m.children(e) if m.type(c) == b"CMapMesh" and (m.g(c, b"physicsType", b"default") or b"").lower() != b"none"]
+            if len(solid) < 2:
+                continue
+            # by each mesh's material list first (cheap); an entity that seems to have both kinds is then judged by its faces
+            if {kind(m.g(m.g(c, b"meshData"), b"materials") or []) for c in solid} >= {"plain", "clip"}:
+                kinds = [kind([mt for _f, _P, _k, mt in _mesh_faces_world(m, c)]) for c in solid]
+                if "clip" not in kinds:
+                    continue
+                n = 0
+                for c, k in zip(solid, kinds):
+                    if k != "plain":
+                        continue
+                    a_ = dmx.geta(m.E[c], b"physicsCollisionProperty")
+                    if a_ is None:
+                        dmx.set_(m.E[c], b"physicsCollisionProperty", dmx.T_STR, b"default")
+                        n += 1
+                    elif not a_[2]:
+                        a_[2] = b"default"
+                        n += 1
+                if n:
+                    rows.append(f"DEFAULT\t{m.cls(e)} {m.name(e) or '(unnamed)'} at {' '.join('%g' % v for v in m.origin(e))}\t{n} plain colliding mesh(es) "
+                                f"beside {kinds.count('clip')} clip mesh(es): Collision Property Override default")
+                    total += n
+                    changed = True
+        if changed:
+            try:
+                _save_map(m, vp, "mixed_collision")
+            except OSError as ex:
+                out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
+                continue
+        else:
+            _keep_map(m, vp)
+        if rows:
+            out += [f"# {vn}"] + rows
+    out.insert(0, f"# plain colliding meshes of entities that also have clip meshes given the default collision property: {total}")
+    return out
+
+
+def _deck_wall_pieces(m, deck):
+    """RIDER_DECK_WALLS: the meshes of a deck as pieces for game_ui.js -> ([[x, y, z, ... corners on the deck's own axes (forward, left, up
+    from its origin), [[corner numbers of a face], ...]]], how many meshes were left out because they are not convex)"""
+    _ve = _bundled_vmapedit()[0]
+    o, rot = [float(v) for v in m.origin(deck)], _ve.rot_matrix([float(v) for v in m.g(deck, b"angles", [0, 0, 0])])
+    num = lambda v: int(v) if v == int(v) else v                                 # noqa: E731
+    pieces, left_out = [], 0
+    for c in m.children(deck):
+        if m.type(c) != b"CMapMesh" or (m.g(c, b"physicsType", b"default") or b"").lower() == b"none":
+            continue
+        verts, index, faces = [], {}, []
+        for _f, poly, _k, _mat in _mesh_faces_world(m, c):
+            loop = []
+            for w in poly:
+                d = [w[k] - o[k] for k in range(3)]
+                q = tuple(round(sum(rot[r][k] * d[r] for r in range(3)), 2) + 0.0 for k in range(3))
+                i = index.setdefault(q, len(verts))
+                if i == len(verts):
+                    verts.append(q)
+                if i not in loop:
+                    loop.append(i)
+            if len(loop) >= 3:
+                faces.append(loop)
+        if len(verts) < 4 or len(faces) < 4:
+            continue
+        # convex: every corner on or behind every face (the faces' normals turned to point away from the middle)
+        mid = [sum(v[k] for v in verts) / len(verts) for k in range(3)]
+        convex = True
+        for loop in faces:
+            n = [0.0, 0.0, 0.0]
+            for i, a in enumerate(loop):
+                a, b = verts[a], verts[loop[(i + 1) % len(loop)]]
+                n = [n[0] + (a[1] - b[1]) * (a[2] + b[2]), n[1] + (a[2] - b[2]) * (a[0] + b[0]), n[2] + (a[0] - b[0]) * (a[1] + b[1])]
+            ln = math.sqrt(sum(x * x for x in n))
+            if ln < 1e-9:
+                continue
+            n = [x / ln for x in n]
+            dist = sum(n[k] * verts[loop[0]][k] for k in range(3))
+            if sum(n[k] * mid[k] for k in range(3)) > dist:
+                n, dist = [-x for x in n], -dist
+            if any(sum(n[k] * v[k] for k in range(3)) > dist + 0.05 for v in verts):
+                convex = False
+                break
+        if not convex:
+            left_out += 1
+            continue
+        pieces.append([[num(x) for v in verts for x in v], faces])
+    return pieces, left_out
+
+
+def add_rider_decks(vmap_paths, export_dir=None):
+    """PHYSBOX_RIDER_DECK: see the setting. Rerun-safe (the deck is found again by its name). RIDER_DECK_WALLS: the decks' pieces go
+    into the addon's game_ui.js (read from the decks themselves each run, so a rerun writes the same). -> log lines"""
+    import json
     dmx = _bundled_vmapedit()[1]
     clip = "materials/tools/toolsplayerclip.vmat"
     out, total = [], 0
+    walls = {}                                   # map -> { deck name: pieces, or the name of a deck with the same pieces }
     for vp in vmap_paths:
         vn = os.path.basename(str(vp))
         try:
@@ -9152,6 +10501,9 @@ def add_rider_decks(vmap_paths):
             kids = dmx.geta(m.E[d], b"children")[2]
             for c in kids_src:
                 j = m.import_subtree(m, c, {}, [m.next_node_id()])
+                a_cp = dmx.geta(m.E[j], b"physicsCollisionProperty")
+                if a_cp is not None and a_cp[2]:
+                    a_cp[2] = b""                     # (ENTITY_MIXED_COLLISION: the physbox's hulls are marked default; the deck is player clip)
                 md = m.g(j, b"meshData")
                 dmx.set_(m.E[md], b"materials", dmx.ARR + dmx.T_STR, [clip.encode()])
                 for st in m.g(m.g(md, b"faceData"), b"streams") or []:
@@ -9164,6 +10516,21 @@ def add_rider_decks(vmap_paths):
             total += 1
             rows.append(f"DECK\tfunc_physbox {nm}\tno longer collides with players (interactsExclude player); {dn}, a player-only copy of its "
                         f"{len(kids_src)} mesh(es) parented to it, carries them (game_ui.js lifts them when it rises)")
+        # RIDER_DECK_WALLS: the pieces of every deck of this map (the ones just made and the ones an earlier run made)
+        fam = _map_family(vp).lower()
+        walls.setdefault(fam, {})
+        if RIDER_DECK_WALLS:
+            same = {}
+            for d in sorted((x for x in m.by_class("func_clip_interaction_layer") if m.name(x).lower().endswith("__deck")), key=lambda x: m.name(x).lower()):
+                pieces, left_out = _deck_wall_pieces(m, d)
+                if not pieces:
+                    rows.append(f"WALLS_NONE\t{m.name(d)}\tno convex mesh ({left_out} not convex): its walls are left to the game")
+                    continue
+                key = json.dumps(pieces, separators=(",", ":"))
+                first = same.setdefault(key, m.name(d).lower())
+                walls[fam][m.name(d).lower()] = pieces if first == m.name(d).lower() else first
+                rows.append(f"WALLS\t{m.name(d)}\t{len(pieces)} piece(s) for game_ui.js" + (f" (the same as {first}'s)" if first != m.name(d).lower() else "")
+                            + (f"; {left_out} mesh(es) not convex, left out: there the walls are left to the game" if left_out else ""))
         if changed:
             try:
                 _save_map(m, vp, "rider_decks")
@@ -9174,6 +10541,36 @@ def add_rider_decks(vmap_paths):
             _keep_map(m, vp)
         if rows:
             out += [f"# {vn}"] + rows
+    # the tables into the addon's game_ui.js (add_map_scripts copied it there before this step, and keeps the tables on a rerun)
+    js = Path(export_dir) / MAP_SCRIPTS_DIR / "game_ui.js" if export_dir else None
+    if js is not None and js.is_file():
+        try:
+            text = js.read_text(encoding="utf-8")
+            mm = _GAMEUI_DECKS_RE.search(text)
+            if not mm:
+                if any(walls.values()):
+                    out.append(f"# {js.name}: no /*GAMEUI_DECKS_BEGIN*/ ... /*GAMEUI_DECKS_END*/ block (an old copy in the scripts folder?): the decks' pieces were not written")
+            else:
+                try:
+                    table = json.loads(mm.group(1)) or {}
+                except ValueError:
+                    table = {}
+                for fam, decks in walls.items():
+                    if decks:
+                        table[fam] = decks
+                    else:
+                        table.pop(fam, None)
+                blob = json.dumps(table, separators=(",", ":"), sort_keys=True)
+                new = _GAMEUI_DECKS_RE.sub(lambda _m: "/*GAMEUI_DECKS_BEGIN*/" + blob + "/*GAMEUI_DECKS_END*/", text, count=1)
+                if new != text:
+                    js.write_text(new, encoding="utf-8")
+                n_decks = sum(len(v) for v in walls.values())
+                if n_decks:
+                    out.append(f"# {js.name}: the pieces of {n_decks} deck(s) are in its DECKS table")
+        except (OSError, UnicodeDecodeError) as ex:
+            out.append(f"# {js.name}: could not write the decks' pieces ({ex})")
+    elif any(walls.values()):
+        out.append("# game_ui.js is not in the addon's scripts folder: the decks' pieces were not written")
     out.insert(0, f"# thruster-driven physboxes given a player-only deck: {total}")
     return out
 
@@ -10251,7 +11648,8 @@ def _env_sprite_own(m, e) -> bool:
     spr = (m.P(e, "s1 env_sprite material", "") or "").strip().replace("\\", "/").lower()
     spr = spr[len("materials/"):] if spr.startswith("materials/") else spr
     spr = spr[:-4] if spr.endswith((".vmt", ".spr")) else spr
-    return bool(spr) and spr not in _ENV_SPRITE_GENERIC
+    # a generic glow that is parented to something is converted too: the importer's env_particle_glow stays where it was switched on
+    return bool(spr) and (spr not in _ENV_SPRITE_GENERIC or (ENV_SPRITE_PARENTED_GLOWS and bool((m.P(e, "parentname", "") or "").strip())))
 
 
 def convert_env_sprites(vmap_paths, vmf_path, export_dir: Path):
@@ -10310,7 +11708,7 @@ def convert_env_sprites(vmap_paths, vmf_path, export_dir: Path):
             o = tuple(round(v) for v in m.origin(e))
             nm = (m.name(e) or "").lower()
             kv = by_no.get((nm, o)) or (by_n.get(nm) if nm else None) or by_o.get(o)
-            if spr in _ENV_SPRITE_GENERIC:
+            if spr in _ENV_SPRITE_GENERIC and not (ENV_SPRITE_PARENTED_GLOWS and (m.P(e, "parentname", "") or "").strip()):
                 # left as the importer's glow; its scale key is the .vmf's (1 when there was none): made the scale CS:GO's client drew
                 # with (a sprite with no scale key was a quarter size)
                 if kv is not None and m.cls(e) == "env_particle_glow":
@@ -11016,18 +12414,6 @@ def physbox_exact_hulls(vmap_paths):
                     n_ += 1
                     hit = True
             ents += hit
-        # physbox prop models an earlier run built with faceMergeAngle 10: updated and recompiled
-        gd = _game_dir(Path(RUN.addon_dir)) if RUN.addon_dir is not None else None
-        if RUN.addon_dir is not None:
-            for f_ in sorted(Path(RUN.addon_dir).glob("models/*/physbox/pb_*.vmdl")):
-                try:
-                    t_ = f_.read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                if "faceMergeAngle = 10.0" in t_:
-                    f_.write_text(t_.replace("faceMergeAngle = 10.0", "faceMergeAngle = 0.0"), encoding="utf-8", newline="\n")
-                    ok_, msg_ = _rc_compile_file(f_)
-                    out.append(f"MODEL\t{f_.relative_to(RUN.addon_dir).as_posix()}\thull faceMergeAngle 10 -> 0, " + ("recompiled" if ok_ else f"recompile failed ({msg_})"))
         if not n_:
             _keep_map(m, vp)
             continue
@@ -12137,7 +13523,7 @@ def _fr_add_to_mesh(m, dmx, node, items, fallback=True, cache=None):
 
     def is_tool(p):
         ml = str(mats[p["attrs"].get("materialindex:0", 0)] if mats else "").lower()
-        return "/tools/" in ml and "/toolsskybox" not in ml
+        return "/tools/" in ml and not _is_sky_vmat(ml)
     tool = [is_tool(p) for p in polys]
     new = _fr_face_polys(items, polys[0]["attrs"], polys[0]["corners"][0]["fvd"], mats, origin)
     # only the mesh's faces touching a new face's box matter below (a mesh can hold 10000+ faces)
@@ -12416,7 +13802,7 @@ def restore_missing_faces(vmap_paths, vmf_path):
                 if ln <= 1e-6:
                     continue
                 faces_all.append((P, nn / ln, mat, n_))  # what seals: any face but clips / triggers
-                if "/tools/" not in ml or "/toolsskybox" in ml:
+                if "/tools/" not in ml or _is_sky_vmat(ml):
                     faces.append((P, nn / ln, mat, n_))  # tool faces (nodraw, occluders) do not stand in for a visible face
         grid = _fr_grid(faces)
 
@@ -15072,15 +16458,15 @@ def dedupe_mesh_materials(vmap_paths):
 
 
 def sky_occluder_and_clips(vmap_paths):
-    """SKY_OCCLUDER: every toolsskybox face -> SKY_OCCLUDER_MATERIAL (all maps). SKY_PLAYERCLIP: CS2's sky material does not stop
+    """Every sky face (whatever sky material it has: toolsskybox, the occluder, skyvisblocker) -> SKY_MATERIAL in a playable map, plain
+    toolsskybox in a 3D skybox map (see SKY_MATERIAL). SKY_PLAYERCLIP: CS2's sky material does not stop
     players, so every sky face of a playable map's world gets a player clip face on top of it (a copy of the sky faces of each world mesh
     in a mesh of its own, SKY_CLIP_MATERIAL). Rerun-safe: a sky face that already has a clip face on it is skipped. -> log lines"""
     _vmapedit, dmx = _bundled_vmapedit()
     _bundled_install("splitfaces")
     sf = sys.modules["splitfaces"]
-    old, new = b"materials/tools/toolsskybox.vmat", SKY_OCCLUDER_MATERIAL.encode()
     clip = SKY_CLIP_MATERIAL.encode()
-    is_sky = lambda x: x.lower().startswith("materials/tools/toolsskybox")      # noqa: E731
+    is_sky = _is_sky_vmat
     out, t_ren, t_clip = [], 0, 0
     for vp in vmap_paths:
         vn = os.path.basename(str(vp))
@@ -15091,17 +16477,24 @@ def sky_occluder_and_clips(vmap_paths):
             continue
         rows, ren = [], 0
         meshes = [n for n, _p in m.walk() if m.type(n) == b"CMapMesh"]
-        if SKY_OCCLUDER:
+        sky_map = (m.g(m.world, b"mapUsageType", b"") or b"") == b"skybox"
+        new = _sky_material(sky_map)
+        new = new.encode() if new else None
+        if new:
+            was = {}
             for n in meshes:
                 md = m.g(n, b"meshData")
                 a = dmx.geta(m.E[md], b"materials") if md is not None else None
-                if a and old in [x.lower() for x in a[2]]:
-                    a[2] = [new if x.lower() == old else x for x in a[2]]
+                old = [x for x in a[2] if _is_sky_vmat(x) and x.lower() != new.lower()] if a else []
+                if old:
+                    for x in old:
+                        was[x.decode("utf-8", "replace")] = was.get(x.decode("utf-8", "replace"), 0) + 1
+                    a[2] = [new if _is_sky_vmat(x) else x for x in a[2]]     # (a list that names it twice now: dedupe_mesh_materials, last)
                     ren += 1
             if ren:
-                rows.append(f"OCCLUDER\t{ren} mesh(es)\ttoolsskybox -> {SKY_OCCLUDER_MATERIAL}")
-        n_clip, orphaned = 0, False
-        if SKY_PLAYERCLIP and (m.g(m.world, b"mapUsageType", b"") or b"") != b"skybox":
+                rows.append(f"SKY\t{ren} mesh(es)\t" + ", ".join(f"{k} ({v})" for k, v in sorted(was.items())) + f" -> {new.decode()}")
+        n_clip, n_reclip, orphaned = 0, 0, False
+        if SKY_PLAYERCLIP and not sky_map:
             par = m.parent_of()
 
             def in_entity(n):
@@ -15114,6 +16507,28 @@ def sky_occluder_and_clips(vmap_paths):
                     p = par.get(p)
                 return False
             key = lambda P: frozenset(tuple(round(c, 1) for c in q) for q in P)      # noqa: E731
+            # the sky clip meshes of a run with another SKY_CLIP_MATERIAL get the one set now: a mesh whose faces all carry one clip
+            # material and each hold a sky face (same plane, inside it: the lighting pass cuts large sky faces up, the clip stays whole)
+            others = {x.encode() for x in _SKY_CLIP_KNOWN} - {clip.lower()}
+            cand = [n for n in meshes if (lambda a: a and all(x.lower() in others for x in a))(m.g(m.g(n, b"meshData"), b"materials") or [])
+                    and not in_entity(n)]
+            if cand:
+                sky_faces = [P for n in meshes if not in_entity(n) and any(is_sky(x) for x in m.g(m.g(n, b"meshData"), b"materials") or [])
+                             for _f, P, _k, mt in _mesh_faces_world(m, n) if is_sky(mt)]
+                was_clip = {}
+                for n in cand:
+                    faces = [P for _f, P, _k, _mt in _mesh_faces_world(m, n)]
+                    cps = [(_pn, _v_dot(_pn, P[0]), [list(q) for q in P]) for P in faces for _pn in [_v_poly_normal(P)] if _pn]
+                    if not faces or len(cps) != len(faces) or not all(any(_poly_inside_any(S, [c]) for S in sky_faces) for c in cps):
+                        continue
+                    a = dmx.geta(m.E[m.g(n, b"meshData")], b"materials")
+                    for x in a[2]:
+                        was_clip[x.decode("utf-8", "replace")] = was_clip.get(x.decode("utf-8", "replace"), 0) + 1
+                    a[2] = [clip for _x in a[2]]
+                    n_reclip += 1
+                if n_reclip:
+                    rows.append(f"CLIP\t{n_reclip} sky clip mesh(es)\t" + ", ".join(f"{k} ({v})" for k, v in sorted(was_clip.items()))
+                                + f" -> {SKY_CLIP_MATERIAL}")
             clipped = set()
             clip_polys = []                      # the clip faces as (unit normal, plane distance, corners): a sky face a later pass cut up
                                                  # (the lighting pass splits large faces) lies inside the clip face made for it whole
@@ -15158,11 +16573,36 @@ def sky_occluder_and_clips(vmap_paths):
                 n_clip += len(sel)
             if n_clip:
                 rows.append(f"PLAYERCLIP\t{n_clip} sky face(s)\tcopied as {os.path.basename(SKY_CLIP_MATERIAL)} faces (CS2's sky stops nothing)")
+        n_cube = 0
+        if not sky_map:
+            # SKY_OCCLUDER_IN_CUBEMAPS: by the faces, not the mesh's material list (a list may name a material no face uses);
+            # after the clip copies are made (a copy takes its sky mesh's settings, and a clip mesh is none of this step's business)
+            for n in meshes:
+                if not any(x.lower() == _SKY_OCCLUDER for x in m.g(m.g(n, b"meshData"), b"materials") or []):
+                    continue
+                fm = [(mt.encode() if isinstance(mt, str) else (mt or b"")).lower() for _f, _P, _k, mt in _mesh_faces_world(m, n)]
+                if not fm:
+                    continue
+                if any(mt != _SKY_OCCLUDER for mt in fm):
+                    rows.append(f"CUBEMAP_MIXED\tmesh at {' '.join('%g' % v for v in m.origin(n))}\t"
+                                f"{sum(1 for mt in fm if mt == _SKY_OCCLUDER)} of {len(fm)} face(s) are sky occluder: "
+                                f"Render to Cubemaps left as it is (the occluder faces show in baked cubemaps)")
+                    continue
+                a_ = dmx.geta(m.E[n], b"renderToCubemaps")
+                if a_ is None:
+                    if not SKY_OCCLUDER_IN_CUBEMAPS:             # (absent = Hammer's default, drawn)
+                        dmx.set_(m.E[n], b"renderToCubemaps", dmx.T_BOOL, False)
+                        n_cube += 1
+                elif bool(a_[2]) != bool(SKY_OCCLUDER_IN_CUBEMAPS):
+                    a_[2] = bool(SKY_OCCLUDER_IN_CUBEMAPS)
+                    n_cube += 1
+            if n_cube:
+                rows.append(f"CUBEMAP\t{n_cube} sky occluder mesh(es)\tRender to Cubemaps {'on' if SKY_OCCLUDER_IN_CUBEMAPS else 'off'}")
         if orphaned:
             # a failed copy was left as an unplaced element (an 11815-face sky mesh copy on mg_n64_goldeneye: 3 MB more in the file and 23%
             # more faces for the face-scale pass, and a map handed back as unchanged although it was not)
             m.prune()
-        if not ren and not n_clip:
+        if not ren and not n_clip and not n_reclip and not n_cube:
             _keep_map(m, vp)
             if rows:                                     # NOT_CLIPPED rows were dropped when nothing else changed (every rerun)
                 out += [f"# {vn}"] + rows
@@ -15172,12 +16612,15 @@ def sky_occluder_and_clips(vmap_paths):
         except OSError as ex:
             out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
             continue
-        print(f"  [SKY] {vn}: {ren} mesh(es) to {os.path.basename(SKY_OCCLUDER_MATERIAL)}, {n_clip} sky face(s) given player clip"
+        print(f"  [SKY] {vn}: {ren} mesh(es) to {os.path.basename(new.decode()) if new else '(left alone)'}, {n_clip} sky face(s) given player clip"
+              + (f", {n_reclip} sky clip mesh(es) changed to {os.path.basename(SKY_CLIP_MATERIAL)}" if n_reclip else "")
+              + (f", Render to Cubemaps set on {n_cube} sky occluder mesh(es)" if n_cube else "") +
               f"; original saved as {os.path.basename(bak)}")
         t_ren += ren
         t_clip += n_clip
         out += [f"# {vn}"] + rows
-    out.insert(0, f"# sky: {t_ren} mesh(es) switched to {os.path.basename(SKY_OCCLUDER_MATERIAL)}, {t_clip} sky face(s) given player clip")
+    out.insert(0, f"# sky: {t_ren} mesh(es) given their sky material ({os.path.basename(SKY_MATERIAL) or 'left alone'} in playable maps, "
+                  f"{os.path.basename(_SKY_PLAIN)} in 3D skybox maps), {t_clip} sky face(s) given player clip")
     return out
 
 
@@ -16077,6 +17520,10 @@ def convert_display_brushes(vmap_paths, vmf_path=None):
             for c in meshes:
                 if not solid:
                     dmx.set_(m.E[c], b"physicsType", dmx.T_STR, b"none")
+                # a brush entity never blocked vis in CS:GO, and as an entity's mesh it did not in CS2 either: as a world mesh it
+                # would (ba_jail_ds_dom: a never-solid nodraw func_brush lying in a doorway next to its func_areaportal hid
+                # everything behind the door, open or not)
+                dmx.set_(m.E[c], b"visexclude", dmx.T_BOOL, True)
             a[2][i:i + 1] = meshes                       # the meshes take the entity's place (same group / layer)
             dead.add(e)
         for el in m.E:
@@ -16276,7 +17723,7 @@ _MS_FILES = {"push_mass": [("push_mass.js", None)], "hurt_zone": [("hurt_zone.js
              "trigger_push": [("trigger_push.js", None)], "speedmod": [("speedmod.js", None)], "game_score": [("game_score.js", None)],
              "softbarrier": [("softbarrier.js", None)], "teleport_cycle": [("teleport_cycle.js", None)],
              "player_equip": [("player_equip.js", None)], "round_end": [("round_end.js", None)], "screen_overlay": [("screen_overlay.js", None)], "player_equip_spawn": [("player_equip_spawn.js", None)],
-             "maker_spawn": [("maker_spawn.js", None)], "client_sound": [("client_sound.js", None)], "game_ui": [("game_ui.js", None)], "view_control": [("view_control.js", None)], "spot_trace": [("spot_trace.js", None)]}
+             "maker_spawn": [("maker_spawn.js", None)], "client_sound": [("client_sound.js", None)], "game_ui": [("game_ui.js", None)], "view_control": [("view_control.js", None)], "spot_trace": [("spot_trace.js", None)], "grenade_children": [("grenade_children.js", None)]}
 _EQ_DATA_RE = re.compile(r"/\*EQ_DATA_BEGIN\*/(.*?)/\*EQ_DATA_END\*/", re.S)
 _EQ_ROLE_RE = re.compile(r"/\*EQ_ROLE\*/.*?/\*EQ_ROLE_END\*/", re.S)
 
@@ -16315,6 +17762,7 @@ def client_sound_script_text(template: str, data: dict, previous: str = "") -> s
     blob = json.dumps(merged, separators=(",", ":"), sort_keys=True)
     return _CSND_DATA_RE.sub(lambda _m: "/*CSND_DATA_BEGIN*/" + blob + "/*CSND_DATA_END*/", template, count=1)
 _GAMEUI_DATA_RE = re.compile(r"/\*GAMEUI_DATA_BEGIN\*/(.*?)/\*GAMEUI_DATA_END\*/", re.S)
+_GAMEUI_DECKS_RE = re.compile(r"/\*GAMEUI_DECKS_BEGIN\*/(.*?)/\*GAMEUI_DECKS_END\*/", re.S)
 _GAMEUI_OUT = {"playeron": "OnCase01", "playeroff": "OnCase02", "pressedforward": "OnCase11", "pressedmoveleft": "OnCase12", "pressedback": "OnCase13",
                "pressedmoveright": "OnCase14", "pressedattack": "OnCase15", "pressedattack2": "OnCase16", "unpressedforward": "OnCase21",
                "unpressedmoveleft": "OnCase22", "unpressedback": "OnCase23", "unpressedmoveright": "OnCase24", "unpressedattack": "OnCase25",
@@ -16324,6 +17772,10 @@ _GAMEUI_CASES = {"Case01": "PlayerOn", "Case02": "PlayerOff", "Case11": "Pressed
                  "Case22": "UnpressedMoveLeft", "Case23": "UnpressedBack", "Case24": "UnpressedMoveRight", "Case25": "UnpressedAttack",
                  "Case26": "UnpressedAttack2"}
 _GAMEUI_OUT_BACK = {v.lower(): _GAMEUI_CASES["Case" + v[6:]] for v in _GAMEUI_OUT.values()}
+# game_ui's four number outputs ("script" mode): output -> (its name in the event the script sends, [(case, value)]): a case of the stand-in
+# for every value the axis can take ("XAxis:-1" ...), on case numbers the layout above leaves free
+_GAMEUI_AXES = {"xaxis": ("XAxis", (("03", -1), ("04", 0), ("05", 1))), "yaxis": ("YAxis", (("06", -1), ("07", 0), ("08", 1))),
+                "attackaxis": ("AttackAxis", (("09", 0), ("10", 1))), "attack2axis": ("Attack2Axis", (("17", 0), ("18", 1)))}
 
 def game_ui_script_text(template: str, data: dict, previous: str = "") -> str:
     """game_ui.js with the maps' game_uis filled in ({map: [[key, logic_case name, CS:GO spawnflags]]}); maps of an earlier run keep theirs."""
@@ -16339,7 +17791,39 @@ def game_ui_script_text(template: str, data: dict, previous: str = "") -> str:
     if not _GAMEUI_DATA_RE.search(template):
         raise ValueError("game_ui.js has no /*GAMEUI_DATA_BEGIN*/ ... /*GAMEUI_DATA_END*/ block")
     blob = json.dumps(merged, separators=(",", ":"), sort_keys=True)
-    return _GAMEUI_DATA_RE.sub(lambda _m: "/*GAMEUI_DATA_BEGIN*/" + blob + "/*GAMEUI_DATA_END*/", template, count=1)
+    text = _GAMEUI_DATA_RE.sub(lambda _m: "/*GAMEUI_DATA_BEGIN*/" + blob + "/*GAMEUI_DATA_END*/", template, count=1)
+    # (the decks' pieces are add_rider_decks' to write, after this step: the copy in the addon keeps the ones it has)
+    dm = _GAMEUI_DECKS_RE.search(previous or "")
+    if dm and _GAMEUI_DECKS_RE.search(text):
+        text = _GAMEUI_DECKS_RE.sub(lambda _m: dm.group(0), text, count=1)
+    return text
+_ID_DATA_RE = re.compile(r"/\*ID_DATA_BEGIN\*/(.*?)/\*ID_DATA_END\*/", re.S)
+
+_GRENADE_CLASSES = ("weapon_hegrenade", "weapon_flashbang", "weapon_smokegrenade", "weapon_molotov", "weapon_incgrenade", "weapon_decoy", "weapon_tagrenade")
+
+
+def _has_grenade_children(m) -> bool:
+    """GRENADE_CHILDREN_SCRIPT: the map has grenades - a grenade entity, or a game_player_equip that hands one out"""
+    if any(m.cls(e) in _GRENADE_CLASSES for e in m.entities()):
+        return True
+    return any(m.P(e, c, None) not in (None, "", "0") for e in m.by_class("game_player_equip") for c in _GRENADE_CLASSES)
+
+
+def impact_damage_script_text(template: str, data: dict, previous: str = "") -> str:
+    """impact_damage.js with the maps' breakable physboxes filled in ({map: {name: [physdamagescale, radius]}}); maps of an earlier run keep theirs."""
+    import json
+    merged = {}
+    mm = _ID_DATA_RE.search(previous or "")
+    if mm:
+        try:
+            merged = json.loads(mm.group(1)) or {}
+        except ValueError:
+            merged = {}
+    merged.update(data)
+    if not _ID_DATA_RE.search(template):
+        raise ValueError("impact_damage.js has no /*ID_DATA_BEGIN*/ ... /*ID_DATA_END*/ block (an old copy?)")
+    blob = json.dumps(merged, separators=(",", ":"), sort_keys=True)
+    return _ID_DATA_RE.sub(lambda _m: "/*ID_DATA_BEGIN*/" + blob + "/*ID_DATA_END*/", template, count=1)
 _SPT_DATA_RE = re.compile(r"/\*SPT_DATA_BEGIN\*/(.*?)/\*SPT_DATA_END\*/", re.S)
 
 def spot_trace_script_text(template: str, data: dict, previous: str = "") -> str:
@@ -16545,10 +18029,30 @@ def _entity_reach(m, e, lo, hi, by_name, depth=0):
     return out
 
 
-def probe_cover_entities(vmap_paths):
-    """PROBE_COVER_ENTITIES: see the setting. -> log lines"""
+def _cover_open(world, p):
+    """is p in open air with 16 units of room on every side (a place to shoot a cubemap from)"""
+    import numpy as np
+    p = np.asarray(p, float)
+    return not any(_point_in_world(world, p + np.array(d, float) * 16.0)
+                   for d in ((0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)))
+
+
+def probe_cover_entities(vmap_paths, vmf_path=""):
+    """PROBE_COVER_ENTITIES: see the setting. -> log lines
+    A volume added here is a stand-in where the map has none, so (2026-12-05, mg_divine's "4 days on water", probes__ent69):
+    - its priority is one below the lowest of the map's own volumes: where it overlaps one of those, theirs lights the place as before
+      (at the same priority it took over the room it reached into, and everything in there went dark);
+    - its origin, where its cubemap is shot from, is the open place in its box that sees the most of the map's lights, props, spawns,
+      destinations and weapons in it (the middle when that does as well): in a brush the cubemap is black, and so it is in an unlit gap
+      under a floor. Needs the .vmf; without one the origin stays in the middle."""
     import numpy as np
     out, total = [], 0
+    world = []
+    if vmf_path:
+        try:
+            world = [w for w in _vmf_brush_solids(vmf_path, detail=True)[1] if w[4]]
+        except Exception:
+            world = []
     for vp in vmap_paths:
         vn = os.path.basename(str(vp))
         try:
@@ -16556,7 +18060,7 @@ def probe_cover_entities(vmap_paths):
         except Exception as ex:
             out.append(f"# {vn}: cannot read ({ex})")
             continue
-        vols, tpl = [], None
+        vols, tpl, low = [], None, 0
         for e in m.by_class("env_combined_light_probe_volume", "env_light_probe_volume"):
             o = np.array(m.origin(e), float)
             try:
@@ -16565,11 +18069,25 @@ def probe_cover_entities(vmap_paths):
             except ValueError:
                 continue
             vols.append((o + mn, o + mx))
+            if not (m.name(e) or "").startswith("probes__ent"):
+                try:
+                    low = min(low, int(float(m.P(e, "indoor_outdoor_level", "0") or 0)))
+                except ValueError:
+                    pass
             if tpl is None and m.cls(e) == "env_combined_light_probe_volume":
                 tpl = {a[0].decode(): a[2].decode("utf-8", "replace") for a in m.props(e)["attrs"] if a[1] == 5}
         if tpl is None:
             _keep_map(m, vp)
             continue                             # no probe volumes in this map (the probe pass did not run): nothing to copy
+        marks = []                               # what a cubemap should see: the lit, used places of the map
+        if world:
+            for e in m.entities():
+                c = m.cls(e)
+                if (c.startswith(("light_", "prop_", "info_player_", "weapon_")) and c != "light_environment") or c == "info_teleport_destination":
+                    try:
+                        marks.append(np.array(m.origin(e), float))
+                    except Exception:
+                        pass
         def covered(lo, hi):
             # every corner, edge middle and the centre inside some volume (a centre-only test missed an entity half outside)
             for fx in (0.0, 0.5, 1.0):
@@ -16648,10 +18166,40 @@ def probe_cover_entities(vmap_paths):
         for k, (lo, hi, who) in enumerate(boxes):
             ctr = np.round((lo + hi) / 2)
             half = np.ceil((hi - lo) / 2)
+            org, moved = ctr, ""
+            if world:
+                # where the cubemap is shot from: an open place that sees the most of what the map has in the box (lights, props, spawns,
+                # destinations, weapons), the nearest the middle among equals. Open alone is not enough: under mg_divine's "4 days on
+                # water" floor there is an open, unlit gap inside the skybox shell, and the nearest open place was in it.
+                near = [w for w in world if not (np.any(w[2] > ctr + half) or np.any(w[3] < ctr - half))]
+                cand = [(0.0, ctr)] if _cover_open(near, ctr) else []
+                for fx in range(1, 8):
+                    for fy in range(1, 8):
+                        for fz in range(1, 8):
+                            q = np.round(ctr - half + 2 * half * np.array([fx, fy, fz]) / 8.0)
+                            if (fx, fy, fz) != (4, 4, 4) and _cover_open(near, q):
+                                cand.append((float(np.sum((q - ctr) ** 2)), q))
+                cand.sort(key=lambda c: (c[0], tuple(c[1])))
+                seen = sorted((float(np.sum((mk - ctr) ** 2)), tuple(mk)) for mk in marks if np.all(np.abs(mk - ctr) <= half))[:24]
+                best = None
+                for d, q in cand[:48]:
+                    n_seen = 0
+                    for _d, mk in seen:
+                        v = np.array(mk) - q
+                        ln = float(np.linalg.norm(v))
+                        if ln < 1.0 or _ray_world_dist(near, q, v / ln, ln) >= ln - 1.0:
+                            n_seen += 1
+                    if best is None or n_seen > best[0]:
+                        best = (n_seen, q)
+                if best is None:
+                    moved = "; no open place was found in it for its origin"
+                elif np.any(best[1] != ctr):
+                    org, moved = best[1], f"; origin put at {' '.join(str(int(x)) for x in best[1])} (the middle is {'inside a brush' if not cand or cand[0][0] else 'out of sight of what is in it'})"
             props = {x: y for x, y in tpl.items() if x not in ("classname", "box_mins", "box_maxs", "targetname")}
-            props.update(targetname=f"probes__ent{k0 + k + 1}", box_mins=" ".join(f"{-v:.6f}" for v in half), box_maxs=" ".join(f"{v:.6f}" for v in half))
-            m.new_entity("env_combined_light_probe_volume", [float(x) for x in ctr], props)
-            rows.append(f"ADDED\tprobes__ent{k0 + k + 1} at {' '.join(str(int(x)) for x in ctr)} size {' '.join(str(int(2 * v)) for v in half)}\t"
+            props.update(targetname=f"probes__ent{k0 + k + 1}", indoor_outdoor_level=str(max(-2, low - 1)),
+                         box_mins=" ".join(f"{v:.6f}" for v in (ctr - half - org)), box_maxs=" ".join(f"{v:.6f}" for v in (ctr + half - org)))
+            m.new_entity("env_combined_light_probe_volume", [float(x) for x in org], props)
+            rows.append(f"ADDED\tprobes__ent{k0 + k + 1} at {' '.join(str(int(x)) for x in ctr)} size {' '.join(str(int(2 * v)) for v in half)}, priority {max(-2, low - 1)}{moved}\t"
                         f"for {', '.join(who[:6])}{' ...' if len(who) > 6 else ''} ({len(who)} not wholly inside a probe volume: drawn dark or black there)")
         if boxes:
             try:
@@ -16671,7 +18219,7 @@ def probe_cover_entities(vmap_paths):
 def probe_detail_entities(vmap_paths):
     """PROBE_DETAIL_ENTITIES: see the setting. Rerun-safe (an entity inside a probes__detail volume is left alone). -> log lines"""
     import numpy as np
-    out, total = [], 0
+    out, total, total_sh = [], 0, 0
     for vp in vmap_paths:
         vn = os.path.basename(str(vp))
         try:
@@ -16689,7 +18237,10 @@ def probe_detail_entities(vmap_paths):
             except ValueError:
                 continue
             if (m.name(e) or "").startswith("probes__detail"):
-                have.append((o + mn, o + mx))
+                try:
+                    have.append((o + mn, o + mx, float(m.P(e, "voxel_size", "0") or 0)))
+                except ValueError:
+                    have.append((o + mn, o + mx, 0.0))
             else:
                 level = lv if level is None else max(level, lv)
         if level is None:
@@ -16699,7 +18250,8 @@ def probe_detail_entities(vmap_paths):
         for e in m.entities():
             if m.name(e):
                 by_name.setdefault(m.name(e).lower(), []).append(e)
-        boxes = []
+        boxes, others = [], []                   # others: (lo, hi, entity) of everything else a volume could cut into
+        reach = {}                               # entity -> [(lo, hi, its thinnest side)] over the way it moves (PROBE_DETAIL_SHADOWS)
         for e in m.entities():
             c = m.cls(e).lower()
             if not c.startswith("func_") or c.startswith(("func_areaportal", "func_clip", "func_nav", "func_water", "func_buyzone", "func_bomb", "func_hostage",
@@ -16717,11 +18269,15 @@ def probe_detail_entities(vmap_paths):
                 continue
             A = np.asarray(pts, float)
             lo, hi = A.min(axis=0), A.max(axis=0)
+            thin_ = float(np.min(hi - lo))
+            mg = PROBE_DETAIL_MARGIN
             for rlo, rhi, _how in _entity_reach(m, e, lo, hi, by_name):
-                rlo, rhi = np.asarray(rlo, float) - PROBE_DETAIL_MARGIN, np.asarray(rhi, float) + PROBE_DETAIL_MARGIN
-                if any(np.all(a <= rlo + PROBE_DETAIL_MARGIN) and np.all(rhi - PROBE_DETAIL_MARGIN <= b) for a, b in have):
+                rlo, rhi = np.asarray(rlo, float), np.asarray(rhi, float)
+                others.append((rlo, rhi, e))
+                reach.setdefault(e, []).append((rlo, rhi, thin_))
+                if any(np.all(a <= rlo) and np.all(rhi <= b) for a, b, _v in have):
                     continue
-                boxes.append([rlo, rhi, [f"{m.cls(e)} {m.name(e) or '(unnamed)'}"], float(np.min(hi - lo))])
+                boxes.append([rlo - mg, rhi + mg, [f"{m.cls(e)} {m.name(e) or '(unnamed)'}"], thin_, rlo, rhi, {e}])
         merged = True
         while merged and len(boxes) > 1:         # touching boxes become one volume
             merged = False
@@ -16729,47 +18285,117 @@ def probe_detail_entities(vmap_paths):
                 for j in range(i + 1, len(boxes)):
                     a, b = boxes[i], boxes[j]
                     if np.all(a[0] <= b[1]) and np.all(b[0] <= a[1]):
-                        boxes[i] = [np.minimum(a[0], b[0]), np.maximum(a[1], b[1]), a[2] + b[2], min(a[3], b[3])]
+                        boxes[i] = [np.minimum(a[0], b[0]), np.maximum(a[1], b[1]), a[2] + b[2], min(a[3], b[3]),
+                                    np.minimum(a[4], b[4]), np.maximum(a[5], b[5]), a[6] | b[6]]
                         del boxes[j]
                         merged = True
                         break
                 if merged:
                     break
+        # A volume must not take in part of something else that is lit from probes: that part was lit from the fine volume and the
+        # rest from the room's (ba_jail_ds_dom: the volume of a keypad button cut into the door beside it, whose near edge then
+        # did not match the rest of the door). Where a model or another brush entity reaches into a volume without being inside
+        # it, the volume's side is moved back to it (never into the entities the volume is for).
+        for e in m.entities():
+            c = m.cls(e).lower()
+            if not c.startswith(("prop_door_rotating", "prop_dynamic", "prop_physics")) or not (m.P(e, "model", "") or "").strip():
+                continue
+            mb, _why = _s1_model_box(m.P(e, "model", ""))
+            o = np.array(m.origin(e), float)
+            if mb:
+                a_, b_ = np.array(mb["box"][0], float), np.array(mb["box"][1], float)
+                r = float(max(np.hypot(x_, y_) for x_ in (a_[0], b_[0]) for y_ in (a_[1], b_[1])))   # (turned any way about its upright axis)
+                others.append((o + [-r, -r, a_[2]], o + [r, r, b_[2]], e))
+            elif c.startswith("prop_door_rotating"):
+                others.append((o - [56.0, 56.0, 60.0], o + [56.0, 56.0, 60.0], e))                  # (model not found: a door's usual size)
+        for b in boxes:
+            for flo, fhi, fe in others:
+                if fe in b[6] or not (np.all(flo < b[1]) and np.all(b[0] < fhi)) or (np.all(b[0] <= flo) and np.all(fhi <= b[1])):
+                    continue
+                if np.all(flo < b[5]) and np.all(b[4] < fhi):
+                    continue                     # it reaches into the entities themselves: nothing to move back to
+                gaps = [(float(flo[k] - b[5][k]), k, 1) for k in range(3) if flo[k] >= b[5][k]] + \
+                       [(float(b[4][k] - fhi[k]), k, 0) for k in range(3) if fhi[k] <= b[4][k]]
+                if not gaps:
+                    continue
+                _g, k, up = max(gaps)
+                if up:
+                    b[1] = b[1].copy(); b[1][k] = min(b[1][k], flo[k])
+                else:
+                    b[0] = b[0].copy(); b[0][k] = max(b[0][k], fhi[k])
         rows = []
         k0 = sum(1 for e in m.by_class("env_light_probe_volume") if (m.name(e) or "").startswith("probes__detail"))
         n_new = 0
-        for lo, hi, who, thin in sorted(boxes, key=lambda b: tuple(np.round(b[0]).tolist() + np.round(b[1]).tolist())):
+        made = []                                # (lo, hi, sample size) of the volumes added now
+        for lo, hi, who, thin, for_, clo, chi in sorted(((b[0], b[1], b[2], b[3], b[6], b[4], b[5]) for b in boxes), key=lambda b: tuple(np.round(b[0]).tolist() + np.round(b[1]).tolist())):
             size = hi - lo
             # a panel thinner than two samples (a vent 8 units thick in a wall between two rooms) had both of its faces lit from the
             # same samples, a mix of the two rooms: samples at half its thickness (4 units at least), so each face has its own
             fine = max(PROBE_DETAIL_VOXEL_MIN, min(PROBE_DETAIL_VOXEL, float(np.floor(thin / 2.0))))
-            vox = next((v for v in dict.fromkeys((fine, PROBE_DETAIL_VOXEL, 2 * PROBE_DETAIL_VOXEL)) if np.all(size / v <= 64)), None)
+            # (a volume for a BRUSH_RENDER_CLASSES entity may be longer than 64 samples: PROBE_DETAIL_MAX_SAMPLES)
+            long_ok = any(m.cls(x) in BRUSH_RENDER_CLASSES for x in for_)
+            vox = next((v for v in dict.fromkeys((fine, PROBE_DETAIL_VOXEL, 2 * PROBE_DETAIL_VOXEL))
+                        if np.all(size / v <= 64) or (long_ok and float(np.prod(np.ceil(size / v))) <= PROBE_DETAIL_MAX_SAMPLES)), None)
             if vox is None:
                 rows.append(f"TOO_BIG\t{' '.join(str(int(x)) for x in np.round(size))} units\tfor {', '.join(who[:4])}{' ...' if len(who) > 4 else ''}: "
                             "left to the room's own probe volume (a volume this size at this detail is too much texture)")
                 continue
             ctr = np.round((lo + hi) / 2)
             half = np.ceil((hi - lo) / 2)
+            # a face of the entities lying exactly between two rows of samples is lit half from the row in front of it and half from
+            # the row behind it, inside the wall (dom: the panel at 2103 1082 60, 8 x 56 units in a 4-unit grid, never matched its
+            # wall; the one at 1185 959 54, 9 thick and so off the grid, did): half a sample more on the thin axis puts it on a row
+            for k in (int(np.argmin(chi - clo)),):           # (the entities' thin axis: the one their large faces look along)
+                if any(min(d % vox, vox - d % vox) < 0.2 * vox for d in (float(clo[k] - (ctr[k] - half[k])), float(chi[k] - (ctr[k] - half[k])))):
+                    half[k] += vox / 2.0
             n_new += 1
             name = f"probes__detail{k0 + n_new}"
             m.new_entity("env_light_probe_volume", [float(x) for x in ctr],
                          {"targetname": name, "StartDisabled": "0", "lightprobetexture": "", "voxel_size": "%g" % vox, "flood_fill": "1", "voxelize": "1",
                           "storage": "-1", "moveable": "0", "indoor_outdoor_level": str(level + 1),
                           "box_mins": " ".join(f"{-v:.6f}" for v in half), "box_maxs": " ".join(f"{v:.6f}" for v in half)})
-            rows.append(f"ADDED\t{name} at {' '.join(str(int(x)) for x in ctr)} size {' '.join(str(int(2 * v)) for v in half)}\tvoxels {vox:g}, priority {level + 1}\t"
+            rows.append(f"ADDED\t{name} at {' '.join(str(int(x)) for x in ctr)} size {' '.join('%g' % (2 * v) for v in half)}\tvoxels {vox:g}, priority {level + 1}\t"
                         f"for {', '.join(who[:6])}{' ...' if len(who) > 6 else ''}")
-        if n_new:
+            made.append((ctr - half, ctr + half, float(vox)))
+        # PROBE_DETAIL_SHADOWS: an entity that was told not to receive shadows (BRUSH_DISABLE_RECEIVING_SHADOWS) receives them again when
+        # it is inside a fine volume whose samples are as fine as its thickness asks for: only then has each of its faces samples of
+        # its own, in front of it, that know which lights reach it. csgo_fine_probes marks it, so the brush render step leaves it alone
+        n_sh = 0
+        for e, lst in reach.items() if PROBE_DETAIL_SHADOWS and BRUSH_DISABLE_RECEIVING_SHADOWS else ():
+            if m.cls(e) not in BRUSH_RENDER_CLASSES:
+                continue
+            ok = True
+            for rlo, rhi, thin_ in lst:
+                vs = [v for a, b, v in have + made if v > 0 and np.all(a <= rlo) and np.all(rhi <= b)]
+                if not vs or min(vs) > max(PROBE_DETAIL_VOXEL_MIN, thin_ / 2.0) + 1e-6:
+                    ok = False
+                    break
+            who_ = f"{m.cls(e)} {m.name(e) or '(unnamed)'} @ {' '.join('%g' % round(x) for x in m.origin(e))}"
+            if ok and ((m.P(e, "csgo_fine_probes", "") or "") != "1" or (m.P(e, "disablereceiveshadows", "") or "") != "0"):
+                m.setp(e, "disablereceiveshadows", "0")
+                m.setp(e, "csgo_fine_probes", "1")
+                n_sh += 1
+                rows.append(f"SHADOWS\t{who_}\treceives shadows again: its faces have fine probe samples of their own (PROBE_DETAIL_SHADOWS)")
+            elif not ok and (m.P(e, "csgo_fine_probes", "") or "") == "1":
+                m.delp(e, "csgo_fine_probes")
+                m.setp(e, "disablereceiveshadows", "1")
+                n_sh += 1
+                rows.append(f"SHADOWS\t{who_}\tno longer inside a fine enough volume: Disable Receiving Shadows on again")
+        if n_new or n_sh:
             try:
                 bak = _save_map(m, vp, "probe_detail")
             except OSError as ex:
                 out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
                 continue
             total += n_new
-            print(f"  [PROBE DETAIL] {vn}: {n_new} fine light probe volume(s) added around brush entities; original saved as {os.path.basename(bak)}")
+            total_sh += n_sh
+            print(f"  [PROBE DETAIL] {vn}: {n_new} fine light probe volume(s) added around brush entities"
+                  + (f", {n_sh} entity(ies) set to receive shadows inside them" if n_sh else "") + f"; original saved as {os.path.basename(bak)}")
         else:
             _keep_map(m, vp)
         out += [f"# {vn}"] + rows
-    out.insert(0, f"# fine light probe volumes added around brush entities: {total}")
+    out.insert(0, f"# fine light probe volumes added around brush entities: {total}"
+               + (f"; {total_sh} entity(ies) inside one set to receive shadows" if total_sh else ""))
     return out
 
 
@@ -16962,80 +18588,6 @@ def entity_playerclip_layer(vmap_paths):
     return out
 
 
-def water_buoyancy(vmap_paths):
-    """WATER_BUOYANCY: see the setting. Rerun-safe. -> log lines"""
-    out, total = [], 0
-    for vp in vmap_paths:
-        vn = os.path.basename(str(vp))
-        try:
-            m = _open_map(vp)
-        except Exception as ex:
-            out.append(f"# {vn}: cannot read ({ex})")
-            continue
-        dmx = _bundled_vmapedit()[1]
-        rows, changed = [], False
-        have = {}
-        for t in m.by_class("trigger_buoyancy"):
-            k = (m.P(t, "csgo_buoyancy_of", "") or "").strip()
-            if k:
-                have[k] = t
-        dens = "%g" % WATER_BUOYANCY_DENSITY
-        for w in m.by_class("func_water"):
-            key = str(m.g(w, b"referenceID") or "")
-            where = f"func_water {m.name(w) or '(unnamed)'}"
-            boxes = []
-            for c in m.children(w):
-                if m.type(c) != b"CMapMesh":
-                    continue
-                bb = m.bounds(c)
-                if bb and all(bb[1][k] - bb[0][k] > 0.5 for k in range(3)):
-                    boxes.append(c)
-            if key in have:
-                t = have[key]
-                if m.P(t, "SetFluidDensity", "") != dens:
-                    m.setp(t, "SetFluidDensity", dens)
-                    changed = True
-                    rows.append(f"DENSITY\t{where}\t{m.name(t)}: fluid density -> {dens}")
-                continue
-            if not boxes:
-                rows.append(f"SKIPPED\t{where}\tno volume (only a flat surface): add a trigger_buoyancy by hand if things should float in it")
-                continue
-            bb = m.bounds(w)
-            props = {"targetname": f"{m.name(w) or 'water'}__buoyancy", "spawnflags": "1036", "StartDisabled": "0",
-                     "SetFluidDensity": dens, "csgo_buoyancy_of": key}
-            if (m.P(w, "parentname", "") or "").strip():
-                props["parentname"] = m.P(w, "parentname", "")
-            centre = [(bb[0][k] + bb[1][k]) / 2 for k in range(3)] if bb else m.origin(w)
-            t = m.new_entity("trigger_buoyancy", centre, props)
-            kids = dmx.geta(m.E[t], b"children")[2]
-            for c in boxes:
-                j = m.import_subtree(m, c, {}, [m.next_node_id()])
-                md = m.g(j, b"meshData")
-                dmx.set_(m.E[md], b"materials", dmx.ARR + dmx.T_STR, [TRIGGER_MATERIAL.encode()])
-                for st in m.g(m.g(md, b"faceData"), b"streams") or []:
-                    if m.E[st]["name"].startswith(b"materialindex"):
-                        a_ = dmx.geta(m.E[st], b"data")
-                        a_[2] = [0] * len(a_[2])
-                kids.append(j)
-            total += 1
-            changed = True
-            rows.append(f"BUOYANCY\t{where}\t+ trigger_buoyancy {props['targetname']} ({len(boxes)} box(es), "
-                        f"{' '.join(str(round(x)) for x in bb[0])} to {' '.join(str(round(x)) for x in bb[1])}, density {dens})")
-        if changed:
-            try:
-                bak = _save_map(m, vp, "water_buoyancy")
-            except OSError as ex:
-                out.append(f"# {vn}: could not write the map ({ex}); nothing was changed in it. Close Hammer and rerun.")
-                continue
-            print(f"  [WATER BUOYANCY] {vn}: {sum(r.startswith('BUOYANCY') for r in rows)} trigger_buoyancy added; original saved as {os.path.basename(bak)}")
-        else:
-            _keep_map(m, vp)
-        if rows:
-            out += [f"# {vn}"] + rows
-    out.insert(0, f"# trigger_buoyancy added over func_water volumes (CS:GO's water floated physics objects; CS2's func_water does not): {total}")
-    return out
-
-
 def scale_thruster_forces(vmap_paths):
     """PHYS_THRUSTER_FORCE: see the setting. Rerun-safe (the .vmf's force is kept in csgo_force and every run works from it). -> log lines"""
     out, total = [], 0
@@ -17065,9 +18617,9 @@ def scale_thruster_forces(vmap_paths):
                 mass = None
                 for t in by_name.get(att, []):
                     nm = m.name(t)
-                    mm = _PROP_NAME_HAS_MASS_RE.match(nm) or re.search(r"__pm(\d+(?:\.\d+)?)", nm, re.I)
-                    if mm:
-                        mass = float(mm.group(1))
+                    mm = _name_mass(nm)
+                    if mm is not None:
+                        mass = mm
                     elif any(m.type(c) == b"CMapMesh" for c in m.children(t)):
                         try:
                             pb = _physbox_mass(m, t)
@@ -17872,6 +19424,7 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
     csnd_data = {}      # map -> [[key, point_soundevent]] for client_sound.js (CLIENT_SOUNDS: report_dropped_io put the outputs back)
     gui_data = {}       # map -> [[key, logic_case name, CS:GO spawnflags]] for game_ui.js (GAME_UI_MODE "script")
     vc_data = {}        # map -> [[k, name, target, spawnflags, wait, trackspeed, relay]] for view_control.js (VIEWCONTROL_SCRIPT)
+    id_data = {}        # map -> {prop name: physdamagescale} for impact_damage.js (IMPACT_DAMAGE_SCRIPT)
     spt_data = {}       # map -> [[end entity, parent, [off], [dir], max]] for spot_trace.js (SPOTLIGHT_TRACE_SCRIPT)
     for vp in vmap_paths:
         vn = os.path.basename(str(vp))
@@ -18096,6 +19649,20 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
                                "kind": m.P(e, "eq_kind", "equip") or "equip",
                                "w": [[x.rsplit(":", 1)[0], _atoi(x.rsplit(":", 1)[1]) if ":" in x else 0] for x in (m.P(e, "eq_w", "") or "").split(";") if x],
                                "p": [x for x in (m.P(e, "eq_p", "") or "").split(";") if x]})
+        # EQUIP_SPAWN_KNIFE only where the map hands out no knives itself: a map with a "Use Only" equip that lists a knife gives
+        # its players their knives when it wants them to have one (mg_divine, mg_hellz, mg_mario_party: knife + gun equips per
+        # game), so there CS:GO's own rule stands (spawn equips, no default knife)
+        # Nor where the map lays knives out to be picked up (mg_piratewars: 50 weapon_knife on the two ships, an empty spawn equip;
+        # in game 2026-12-07 the default knife stayed and the map's own could not be taken): a player who has a knife cannot pick
+        # one up, so knives placed in a map are for players who spawn without
+        n_knives_ = sum(1 for e in m.entities() if m.cls(e).startswith(("weapon_knife", "weapon_bayonet")))
+        if any(E_["kind"] == "equip" and E_["sf"] & 1 and any(w_[0].lower().startswith(("weapon_knife", "weapon_bayonet")) for w_ in E_["w"])
+               for E_ in eq_entries) or n_knives_:
+            if n_knives_ and any(E_["kn"] and E_["sp"] for E_ in eq_entries):
+                rows.append(f"SPAWN_KNIFE\t{n_knives_} knife entit{'y' if n_knives_ == 1 else 'ies'} placed in the map\tplayers get no knife at spawn "
+                            "(EQUIP_SPAWN_KNIFE not applied): the map hands its own out, and a player who has a knife cannot pick one up")
+            for E_ in eq_entries:
+                E_["kn"] = 0
         so_entries = []
         for e in m.by_class("env_screenoverlay"):
             if not (m.P(e, "so_g", "") or "").strip() or not m.name(e):
@@ -18110,10 +19677,14 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
         # (mm: the logic_measure_movements that follow the weapon. They hold the entity they found at spawn, and a picked-up weapon can
         # be a new entity in CS2: the script points them at it again. mg_divine's deag knives move a particle with their carrier)
         _mm = collections.defaultdict(list)
+        _mt = {}                                  # weapon name -> {logic: [Target, MeasureReference, TargetReference, scale]}: the script does these logics' work
         for e in m.by_class("logic_measure_movement"):
             if m.name(e) and (m.P(e, "MeasureTarget", "") or "").strip():
                 _mm[m.P(e, "MeasureTarget", "").strip().lower()].append(m.name(e))
-        eq_named = [{"n": m.name(e), "c": m.cls(e), "o": [round(x, 1) for x in m.origin(e)], "mm": sorted(set(_mm.get(m.name(e).lower(), [])))}
+                _mt.setdefault(m.P(e, "MeasureTarget", "").strip().lower(), {})[m.name(e)] = [
+                    (m.P(e, "Target", "") or "").strip(), (m.P(e, "MeasureReference", "") or "").strip(),
+                    (m.P(e, "TargetReference", "") or "").strip(), _atof(m.P(e, "TargetScale", "1") or "1") or 1.0]
+        eq_named = [{"n": m.name(e), "c": m.cls(e), "o": [round(x, 1) for x in m.origin(e)], "mm": sorted(set(_mm.get(m.name(e).lower(), []))), "mt": _mt.get(m.name(e).lower(), {})}
                     for e in m.entities() if m.cls(e).startswith("weapon_") and m.name(e)]
         if EQUIP_SCRIPT and (eq_entries or eq_named) and not is_prefab:
             eq_data[_map_family(vp).lower()] = {"e": sorted(eq_entries, key=lambda x: (x["i"], x["k"])), "wn": eq_named}
@@ -18207,7 +19778,7 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
                     o = m.conn_tuple(cc)[0]
                     if o.lower() in _GAMEUI_OUT:
                         dmx.set_(cc, b"outputName", dmx.T_STR, _GAMEUI_OUT[o.lower()].encode())
-                    elif not o.lower().startswith("oncase"):
+                    elif not o.lower().startswith("oncase") and not (GAME_UI_MODE == "script" and o.lower() in _GAMEUI_AXES):
                         kept_out[o] += 1
                 lost = [w for b_, w in ((64, "Hide Weapon"), (128, "+use deactivates")) if fl & b_ and (b_ == 64 or GAME_UI_MODE == "cs2fixes")]
                 if _num(m.P(e, "FieldOfView", "") or "-1", -1.0) > 0:
@@ -18217,10 +19788,38 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
                             + (f"; NOT COPIED: {', '.join(lost)}" if lost else "")
                             + (f"; outputs with no CS2 version left as they were (they never fire): {', '.join(f'{o} x{c}' for o, c in sorted(kept_out.items()))}" if kept_out else ""))
                 changed = True
+            # the number outputs (XAxis / YAxis / AttackAxis / Attack2Axis; "script" mode): CS:GO sent the axis' value (-1 / 0 / 1; 0 / 1) as the
+            # parameter whenever it changed (CGameUI::Think), e.g. to a logic_case that starts / stops / reverses a func_rotating (a cannon
+            # turned with the movement keys). Each such output becomes one OnCaseNN output per value on the stand-in, passing that number
+            # on, written as CS2 writes a float ("1.0": what LOGIC_CASE_FLOAT_TEXT has given the cases of a logic_case it feeds); an
+            # output with a parameter of its own keeps it. game_ui.js sends "XAxis:1" ... (the list marks which game_uis use an axis).
+            if GAME_UI_MODE == "script":
+                for e in m.by_class("logic_case"):
+                    if (m.P(e, "csgo_class", "") or "").lower() != "game_ui":
+                        continue
+                    axc = [cc for cc in m.conns(e) if m.conn_tuple(cc)[0].lower() in _GAMEUI_AXES]
+                    if not axc:
+                        continue
+                    n_ax = collections.Counter()
+                    for cc in axc:
+                        o, t, i, prm, d, n = m.conn_tuple(cc)
+                        word, cases_ = _GAMEUI_AXES[o.lower()]
+                        own = prm.strip() and prm.strip().lower() != "(null)"
+                        for case_, val in cases_:
+                            m.add_conn(e, "OnCase" + case_, t, i, prm if own else f"{val}.0", d or 0.0, n if n is not None else -1)
+                            if (m.P(e, "Case" + case_, "") or "") != f"{word}:{val}":
+                                m.setp(e, "Case" + case_, f"{word}:{val}")
+                        n_ax[word] += 1
+                    a_ = dmx.geta(m.E[e], b"connectionsData")
+                    a_[2] = [x for x in a_[2] if not any(m.E[x] is cc for cc in axc)]
+                    rows.append(f"GAME_UI_AXIS\tgame_ui {m.name(e)}\t{', '.join(f'{w} x{c}' for w, c in sorted(n_ax.items()))}: one output per value "
+                                "the axis takes (OnCaseNN, passing the number on); game_ui.js sends them")
+                    changed = True
             guis = {}
             for e in m.by_class("logic_case"):
                 if (m.P(e, "csgo_class", "") or "").lower() == "game_ui" and m.name(e):
-                    guis.setdefault(m.name(e).lower(), (m.name(e), int(m.P(e, "csgo_spawnflags", "0") or 0)))
+                    ax_ = 1 if any((m.P(e, "Case" + cs_[0][0], "") or "").startswith(w_ + ":") for w_, cs_ in _GAMEUI_AXES.values()) else 0
+                    guis.setdefault(m.name(e).lower(), (m.name(e), int(m.P(e, "csgo_spawnflags", "0") or 0), ax_))
             if guis and GAME_UI_MODE == "script" and not any(x.lower() == "prefabs" for x in Path(str(vp)).parts[:-1]):
                 n_in = collections.Counter()
                 all_names = {(m.name(x) or "").lower() for x in m.entities()} - {""}
@@ -18242,7 +19841,7 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
                 # a wildcard target (dingy*_ui is not possible in Source, dingy* is): the script gets the pattern as a key with no name
                 pats = sorted({mm_.group(1) for _s, cc in m.all_conns() if m.conn_tuple(cc)[1].lower() == "game_ui" and m.conn_tuple(cc)[2].lower() == "runscriptinput"
                                for mm_ in [re.match(r"^gui_(?:on|off)_(.*\*)$", m.conn_tuple(cc)[3])] if mm_})
-                gui_data[_map_family(vp).lower()] = [[k_, v_[0], v_[1]] for k_, v_ in sorted(guis.items())] + [[p_, "", 0] for p_ in pats]
+                gui_data[_map_family(vp).lower()] = [[k_, v_[0], v_[1]] + ([1] if v_[2] else []) for k_, v_ in sorted(guis.items())] + [[p_, "", 0] for p_ in pats]
         # ---- point_viewcontrol (gone in CS2) -> info_target + view_control.js (VIEWCONTROL_SCRIPT)
         if VIEWCONTROL_SCRIPT and not any(x.lower() == "prefabs" for x in Path(str(vp)).parts[:-1]):
             used_k = {_atoi(m.P(e, "vc_k", "0")) for e in m.by_class("info_target") if (m.P(e, "csgo_class", "") or "").lower() == "point_viewcontrol"}
@@ -18321,8 +19920,8 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
         if SPOTLIGHT_TRACE_SCRIPT:
             spt = []
             for x in m.by_class("info_particle_system"):
-                if not (m.P(x, "csgo_spot_parent", "") or "") or not m.name(x):
-                    continue
+                if not (m.P(x, "csgo_spot_parent", "") or "") or not m.name(x) or (m.P(x, "csgo_spot_light", "") or "") != "1":
+                    continue                         # (no dynamic light on its end: nothing for the script to carry)
                 try:
                     spt.append([m.name(x), m.P(x, "csgo_spot_parent"), [float(v) for v in m.P(x, "csgo_spot_off", "").split()[:3]],
                                 [float(v) for v in m.P(x, "csgo_spot_dir", "").split()[:3]], float(m.P(x, "csgo_spot_max", "500") or 500)])
@@ -18331,10 +19930,39 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
             spt = sorted(r for r in spt if len(r[2]) == 3 and len(r[3]) == 3)
             if spt:
                 spt_data[_map_family(vp).lower()] = spt
-                rows.append(f"SPOT_TRACE\t{len(spt)} spotlight beam(s) on moving parents\ttraced every tick by spot_trace.js while their parent moves")
+                rows.append(f"SPOT_TRACE\t{len(spt)} spotlight beam(s) with a dynamic light on moving parents\ttraced every tick by spot_trace.js while "
+                            "their parent moves: the light is carried to where the beam ends")
+        # ---- impact_damage.js: every func_physbox with a health, by name with its physdamagescale (0 or none = 1, as CS2's own
+        # default, server.dll 0x180ed13d3) and how far from its middle its surface can be (half its box's diagonal: the script looks
+        # that far for what it hit). One without a name gets one (set_physbox_masses names those outside templates already)
+        if IMPACT_DAMAGE_SCRIPT:
+            idd, taken_, k_ = {}, {(m.name(x) or "").lower() for x in m.entities()}, 0
+            for x in m.by_class("func_physbox"):
+                if not _fnum(m.P(x, "health", "0")) > 0:
+                    continue
+                nm_ = m.name(x)
+                if not nm_:
+                    while f"impact_box_{k_}" in taken_:
+                        k_ += 1
+                    nm_ = f"impact_box_{k_}"
+                    taken_.add(nm_)
+                    m.setp(x, "targetname", nm_)
+                    changed = True
+                    rows.append(f"IMPACT_DAMAGE\tfunc_physbox without a name\tnamed {nm_} (impact_damage.js knows its physboxes by name)")
+                sc_ = _fnum(m.P(x, "physdamagescale", "1"), 1.0)
+                try:
+                    got_ = _physbox_mass(m, x)
+                except Exception:
+                    got_ = None
+                rad_ = round(0.5 * math.sqrt(sum(v_ * v_ for v_ in got_[1])), 1) if got_ else 0.0
+                was_ = idd.get(nm_.lower(), [0.0, 0.0])
+                idd[nm_.lower()] = [max(was_[0], sc_ if sc_ > 0 else 1.0), max(was_[1], rad_)]
+            if idd:
+                id_data[_map_family(vp).lower()] = idd
+                rows.append(f"IMPACT_DAMAGE\t{len(idd)} name(s) of func_physbox with a health\timpact_damage.js gives them CS:GO's damage for what they run into")
         # ---- point_script per script the map uses, + the HUD layout
         users = [m.name(x).lower() for x in m.entities() if m.cls(x) != "point_script" and m.name(x)]
-        use = {"push_mass": any(re.match(r"push_\d", n) for n in users) or (
+        use = {"push_mass": any(re.match(r"push_\d", n) or _PROP_NAME_TAIL_MASS_RE.search(n) for n in users) or (
                    MOVER_UNSTICK_SCRIPT and not any(x.lower() == "prefabs" for x in Path(str(vp)).parts[:-1])
                    and any(m.cls(x) in _MOVER_CLASSES for x in m.entities())),
                "hurt_zone": any(n.startswith("hurt_") for n in users),
@@ -18347,9 +19975,11 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
                "game_ui": _map_family(vp).lower() in gui_data,
                "view_control": _map_family(vp).lower() in vc_data,
                "spot_trace": _map_family(vp).lower() in spt_data,
+               "impact_damage": _map_family(vp).lower() in id_data,
                "screen_overlay": _map_family(vp).lower() in so_data,
                "player_equip_spawn": _map_family(vp).lower() in eq_data and (bool(eq_data[_map_family(vp).lower()]["wn"])
                                                                              or any(x["sp"] for x in eq_data[_map_family(vp).lower()]["e"])),
+               "grenade_children": GRENADE_CHILDREN_SCRIPT and _has_grenade_children(m),
                "debug_watch": DEBUG_WATCH_SCRIPT and not any(x.lower() == "prefabs" for x in Path(str(vp)).parts[:-1]),
                "speedmod": any(dmx.get(cc, b"targetName").decode("utf-8", "replace").lower() == "speedmod" and
                                dmx.get(cc, b"overrideParam").decode("utf-8", "replace").startswith("Speed_") for _s, cc in m.all_conns())}
@@ -18463,6 +20093,13 @@ def add_map_scripts(vmap_paths, export_dir: Path, push_data=None):
             if fname == "screen_overlay.js":
                 try:
                     data = screen_overlay_script_text(data.decode("utf-8"), so_data, d_.read_text(encoding="utf-8") if d_.is_file() else "").encode("utf-8")
+                except (ValueError, UnicodeDecodeError) as ex:
+                    files.append(f"FAILED\t{fname}\t{ex}")
+                    problems.append(f"{fname}: {ex}")
+                    continue
+            if fname == "impact_damage.js":
+                try:
+                    data = impact_damage_script_text(data.decode("utf-8"), id_data, d_.read_text(encoding="utf-8") if d_.is_file() else "").encode("utf-8")
                 except (ValueError, UnicodeDecodeError) as ex:
                     files.append(f"FAILED\t{fname}\t{ex}")
                     problems.append(f"{fname}: {ex}")
@@ -20805,7 +22442,7 @@ def fix_spawn_heights(vmap_paths):
     spawn_cls = ("info_player_terrorist", "info_player_counterterrorist", "info_player_start", "info_deathmatch_spawn")
     soft_ent = ("trigger_", "func_illusionary", "func_water", "func_buyzone", "func_bomb_target", "func_hostage_rescue", "func_precipitation",
                 "func_ladder", "env_", "point_", "info_", "func_clip_vphysics")     # func_clip_vphysics stops physics objects, not players
-    soft_mat = ("materials/tools/toolstrigger", "materials/tools/toolsskybox", "materials/tools/toolsblocklight", "materials/tools/toolshint",
+    soft_mat = ("materials/tools/toolstrigger", "materials/tools/toolsskybox", "materials/tools/skyvisblocker", "materials/tools/toolsblocklight", "materials/tools/toolshint",
                 "materials/tools/toolsskip", "materials/tools/toolsfog", "materials/tools/toolslight", "materials/tools/toolsareaportal",
                 "materials/tools/toolsoccluder", "materials/tools/toolsvisblocker", "materials/tools/toolsbuyzone", "materials/tools/toolsbombsite",
                 "materials/tools/toolsblock_los", "materials/tools/toolsinvisibleladder")
@@ -21573,7 +23210,8 @@ def fix_brush_render(vmap_paths, backup_dir):
                     m.setp(e, "disableshadows", str(cast)); ch.append(f"Cast Shadows {BRUSH_CAST_SHADOWS}")
                 if mode and m.P(e, "rendermode") != mode:
                     m.setp(e, "rendermode", mode); ch.append(f"Render Mode {BRUSH_RENDER_MODE}")
-                if BRUSH_DISABLE_RECEIVING_SHADOWS is not None and m.P(e, "disablereceiveshadows") != str(int(BRUSH_DISABLE_RECEIVING_SHADOWS)):
+                if BRUSH_DISABLE_RECEIVING_SHADOWS is not None and m.P(e, "disablereceiveshadows") != str(int(BRUSH_DISABLE_RECEIVING_SHADOWS)) \
+                        and not (PROBE_DETAIL_ENTITIES and PROBE_DETAIL_SHADOWS and (m.P(e, "csgo_fine_probes", "") or "") == "1"):
                     m.setp(e, "disablereceiveshadows", str(int(BRUSH_DISABLE_RECEIVING_SHADOWS))); ch.append("Disable Receiving Shadows %s" % ("on" if BRUSH_DISABLE_RECEIVING_SHADOWS else "off"))
                 if BRUSH_DISABLE_MESH_MERGING is not None:
                     k = [c for c in meshes if bool(m.g(c, b"disablemerging", False)) != BRUSH_DISABLE_MESH_MERGING]
@@ -21636,15 +23274,12 @@ def add_water_volumes(vmap_paths, export_dir: Path, backup_dir, vmf_path=None):
     swaps = {}                   # (old material, new material, why) -> meshes
     converted = {}               # Source1 water material -> (CS2 vmat written, why)  (WATER_CONVERT)
     sky_scale = None             # the 3D skybox map's sky_camera scale, when one of the maps is a 3D skybox map
-    sky_water = False            # ... and whether that 3D skybox has water for the main map's water to fade into
     for _vp in vmap_paths:
         if _is_skybox_map(_vp):
             try:
                 _sm = _open_map(_vp)
                 _c = _sm.by_class("sky_camera")
                 sky_scale = float(_sm.P(_c[0], "scale", "16") or 16) if _c else 16.0
-                sky_water = sky_water or any(_water_material(x.decode("utf-8", "replace"))[0] for n_, _q in _sm.walk() if _sm.type(n_) == b"CMapMesh"
-                                             for x in (_sm.g(_sm.g(n_, b"meshData"), b"materials") or []))
                 _keep_map(_sm, _vp)
             except Exception:
                 pass
@@ -21985,7 +23620,14 @@ def add_water_volumes(vmap_paths, export_dir: Path, backup_dir, vmf_path=None):
             for x in hits:
                 water_mats.setdefault(x, _water_material(x)[1])
             if len(hits) < len(mesh_mats(n)):           # the importer merged the water with other brushes (sky, walls): split the water faces off
-                wn = _split_water_faces(m, n)
+                # (the nodraw faces on the .vmf's water brush, its sides and bottom, go with the water: left in the world they are a
+                # nodraw world mesh, which blocks vis and is solid in CS2, where the water brush was neither. mg_divine's map chooser
+                # pool: its bottom, the whole pool wide, and two sides stayed in the world)
+                if vmf_water_mm:
+                    _kp = {f for f, P, _k, mt in _mesh_faces_world(m, n) if "toolsnodraw" in mt.lower() and on_water_brush(P)}
+                    wn = _split_water_faces(m, n, keep_idx=_kp)
+                else:
+                    wn = _split_water_faces(m, n)
                 if wn is n:
                     world.append((n, b))
                     continue
@@ -22107,15 +23749,7 @@ def add_water_volumes(vmap_paths, export_dir: Path, backup_dir, vmf_path=None):
                             water_mats.setdefault(x, _water_material(x)[1])
         # ---- Source1 water materials -> CS2 water materials of their own (WATER_CONVERT); the rest -> a stock CS2 water (WATER_MATERIAL)
         is_sky = _is_skybox_map(vp)
-        blend = None                             # main map with a 3D skybox: its biggest water fades into the skybox water
-        # (only when the 3D skybox has water: Map UV Min / Max is then the biggest water's box, and csgo_water_fancy does not draw water
-        # outside it - ba_jail_os_gulag_d, no water in its skybox: every pool but the biggest would have been left out)
-        if WATER_CONVERT and not is_sky and sky_scale and sky_water and m.by_class("skybox_reference"):
-            sea = [w for w in waters if m.bounds(w)]
-            if sea:
-                bb = m.bounds(max(sea, key=lambda w: (m.bounds(w)[1][0] - m.bounds(w)[0][0]) * (m.bounds(w)[1][1] - m.bounds(w)[0][1])))
-                blend = (bb[0], bb[1], sky_scale)
-        if WATER_CONVERT and is_sky:            # 3D skybox map: its water uses the <name>_skybox copy (same look, no fade)
+        if WATER_CONVERT and is_sky:            # 3D skybox map: its water uses the <name>_skybox copy (the same water at the skybox's scale)
             for w in waters:
                 for c in m.children(w):
                     md = m.g(c, b"meshData") if m.type(c) == b"CMapMesh" else None
@@ -22132,7 +23766,7 @@ def add_water_volumes(vmap_paths, export_dir: Path, backup_dir, vmf_path=None):
                                 converted[key] = make_cs2_water_vmat(base, export_dir, skybox=True, sky_scale=sky_scale or 16.0)
                             if converted[key][0] and mat != _water_skybox_name(base):
                                 x = _water_skybox_name(base).encode("utf-8")
-                                rows.append(f"SKYBOX_WATER_MATERIAL\t{mat} -> {_water_skybox_name(base)}\t3D skybox map: same water, no fade")
+                                rows.append(f"SKYBOX_WATER_MATERIAL\t{mat} -> {_water_skybox_name(base)}\t3D skybox map: the same water at the skybox's scale")
                         new.append(x)
                     if new != a[2]:
                         a[2] = new
@@ -22147,7 +23781,7 @@ def add_water_volumes(vmap_paths, export_dir: Path, backup_dir, vmf_path=None):
                         if (_water_material(mat)[0] and mat not in converted
                                 and (mat.lower() in vmf_water_mats
                                      or (not mat.lower().startswith("materials/liquids/") and _water_vmat_missing(mat, export_dir)))):
-                            converted[mat] = make_cs2_water_vmat(mat, export_dir, blend=blend)
+                            converted[mat] = make_cs2_water_vmat(mat, export_dir)
         # ---- swaps: WATER_MATERIAL_MAP; a <name>_skybox.vmat whose copy is gone (WATER_CONVERT off / failed) back to <name>.vmat
         for w in waters:
             for c in m.children(w):
@@ -25172,6 +26806,73 @@ def sound_ranges(vmap_paths, sound_events: dict, vols: dict = None, levels: dict
                     vols[name] = max(vols.get(name, 0.0), 1.0)
     return out
 
+def sound_dry_oneshots(vmap_paths, vmf_of, sound_events: dict, loop_names):
+    """SOUND_DRY_MUSIC_NO_CULL. -> (event names that must never be culled by distance, log lines).
+    CS:GO's mixer freed a sound whose volume had dropped to nothing unless it looped, was speech, or was "dry": the '#' in front of its
+    file name (CS:GO engine.dll: the channel flag the mixer tests is set from that character). So a '#' music track that does not loop
+    kept running, unheard, for a player out of its range, and was there when he walked into range. CS2's csgo_mega sound stack ends a
+    sound that does not loop for a listener once its distance volume is under voice_culling_threshold (0.001): such a track was lost
+    for whoever was out of range when it started, or stepped out of range. The events of those sounds get voice_culling_threshold = 0.
+    Which: ambient_generic in the .vmf (the converted map's message no longer has the '#') whose message - or every wave of the
+    soundscript it names - starts with a prefix holding '#', whose event does not loop (a looping one CS2 keeps, and starts again in
+    range), and that has a range (not Play everywhere, radius above 0). An event several entities play is only taken when all of them
+    have the '#' (listed MIXED otherwise)."""
+    by_key = {}
+    for name, v in sound_events.items():
+        by_key[name.lower()] = name
+        for f in (v[0] if isinstance(v, tuple) else [v]):
+            by_key.setdefault(f.lower(), name)
+    users, rows = {}, []
+    for vp in vmap_paths:
+        vmf = vmf_of.get(vp, "")
+        if not vmf or not Path(vmf).is_file():
+            continue
+        for ve in parse_vmf_file(vmf):
+            kv = ve["kv"]
+            if kv.get("classname", "").lower() != "ambient_generic":
+                continue
+            raw = (kv.get("message") or "").strip().replace("\\", "/")
+            msg = raw.lstrip(_WAVE_PREFIX_CHARS).lower()
+            if not msg:
+                continue
+            dry = "#" in raw[:len(raw) - len(raw.lstrip(_WAVE_PREFIX_CHARS))]
+            name = by_key.get(msg)
+            base, ext = os.path.splitext(msg)
+            if not name and ext in (".vsnd", ".wav", ".mp3"):
+                name = by_key.get((base if base.startswith("sounds/") else "sounds/" + base.removeprefix("sound/")) + ".vsnd")
+            if not name:
+                continue
+            try:
+                flags = int(float(kv.get("spawnflags", "0") or 0))
+            except ValueError:
+                flags = 0
+            everywhere = bool(flags & 1)
+            if ext not in (".vsnd", ".wav", ".mp3"):       # a soundscript: its waves carry the prefix
+                waves = (load_soundscripts().get(msg) or (None, []))[1]
+                dry = bool(waves) and all("#" in w[:len(w) - len(w.lstrip(_WAVE_PREFIX_CHARS))] for w in waves)
+            else:
+                try:
+                    _rv = str(kv.get("radius", "")).strip()
+                    everywhere = everywhere or (_rv != "" and float(_rv) <= 0)
+                except ValueError:
+                    pass
+            users.setdefault(name, []).append((dry, everywhere, kv.get("targetname", "") or "(unnamed)", raw))
+    out = set()
+    for name, us in sorted(users.items()):
+        if name in loop_names or not any(u[0] for u in us):
+            continue
+        who = ", ".join(sorted({u[2] for u in us}))
+        if not all(u[0] for u in us):
+            rows.append(f"MIXED\t{name}\t{who}\tplayed with and without the '#': left as it is (culled out of range)")
+        elif all(u[1] for u in us):
+            rows.append(f"EVERYWHERE\t{name}\t{who}\t'#' music that plays everywhere: never out of range, nothing to do")
+        else:
+            out.add(name)
+            rows.append(f"NO_CULL\t{name}\t{who}\t'#' music that does not loop, with a range: voice_culling_threshold = 0 (keeps running out of range, as in CS:GO)")
+    rows.insert(0, f"# '#' (dry mix) sounds that do not loop and have a range: events never culled by distance: {len(out)}")
+    return out, rows
+
+
 def _source1_soundlevel(radius: float) -> int:
     """ambient_generic (Source SDK sound.cpp, ComputeSoundlevel): dB = 40 + 20*log10(radius / 36), truncated to an int."""
     return int(40 + 20 * math.log10(radius / 36.0))
@@ -25226,7 +26927,7 @@ def _curve_lines(prop: str, radius: float, end_vol: float):
             '\t\t\t[', f'\t\t\t\t{radius:.1f}, {end_vol:.1f}, 0.0, 0.0,', '\t\t\t\t2.0, 3.0,', '\t\t\t],',
             '\t\t]']
 
-def write_soundevents(export_dir: Path, events: dict, log_copy: str, loop_names=(), ranges=None, vols=None, levels=None):
+def write_soundevents(export_dir: Path, events: dict, log_copy: str, loop_names=(), ranges=None, vols=None, levels=None, nocull=()):
     """Merge one csgo_mega soundevent per converted sound into soundevents/soundevents_addon.vsndevts
     (Valve's addon template layout: quoted names, vsnd_files_track_01). An existing file is kept; our
     block between the BEGIN/END markers is replaced on each run. Names already defined elsewhere in the
@@ -25281,6 +26982,8 @@ def write_soundevents(export_dir: Path, events: dict, log_copy: str, loop_names=
             else:
                 block += _curve_lines("distance_volume_mapping_curve", ranges[name], 1.0 if ranges[name] >= SOUND_EVERYWHERE_RADIUS else 0.0)
             block += _curve_lines("distance_unfiltered_stereo_mapping_curve", ranges[name], 1.0 if ranges[name] >= SOUND_EVERYWHERE_RADIUS else 0.0)
+        if nocull and name in nocull and name not in loop_names:      # SOUND_DRY_MUSIC_NO_CULL (sound_dry_oneshots)
+            block.append('\t\tvoice_culling_threshold = 0.0')
         block += ['\t}', '']
     block.append(SE_END)
     block_text = "\n".join(block) + "\n"
@@ -28629,7 +30332,7 @@ def report_absurd_scale_faces(vmap_paths, vmf_path: str):
                 dd = parse_vmt(Path(vp_))
                 vtf = resolve_vtf(dd["basetexture"]) if dd.get("basetexture") else None
                 hd = parse_vtf_header(vtf) if vtf else None
-                info = f"vmt {os.path.relpath(vp_, SOURCE1_ROOTS[0]) if SOURCE1_ROOTS and str(vp_).startswith(SOURCE1_ROOTS[0]) else vp_}; $basetexture {dd.get('basetexture')}" + (f" ({hd['width']}x{hd['height']})" if hd else "")
+                info = f"vmt {os.path.relpath(vp_, SOURCE1_ROOT) if SOURCE1_ROOT and str(vp_).startswith(SOURCE1_ROOT) else vp_}; $basetexture {dd.get('basetexture')}" + (f" ({hd['width']}x{hd['height']})" if hd else "")
             else:
                 info = "no .vmt found in the Source1 folders"
         except Exception:
@@ -30101,7 +31804,7 @@ def _vmap_entities_io(path: str):
         elif ccl == "game_ui":                   # GAME_UI_MODE: a logic_case with the outputs renamed OnCaseNN; an unnamed one was named game_ui__<N>
             cls, name = ccl, re.sub(r"^game_ui__\d+$", "", name)
             conns = [(_GAMEUI_OUT_BACK.get(c_[0].lower(), c_[0]),) + c_[1:] for c_ in conns]
-        elif ccl in ("trigger_teleport", "game_player_equip", "player_weaponstrip", "game_round_end", "func_physbox_multiplayer", "game_score"):
+        elif ccl in ("trigger_teleport", "game_player_equip", "player_weaponstrip", "game_round_end", "func_physbox_multiplayer", "game_score", "filter_activator_class"):
             cls = ccl                            # CSGO_TELEPORTS trigger_multiple / EQUIP_SCRIPT point_script or info_target: the entity it was
         elif ccl == "equip_stub":                # EQUIP_SCRIPT's stand-in: an unnamed spawn equip is itself the stand-in; a named one is new
             cls = "game_player_equip" if not name else "equip_stub"
@@ -30342,8 +32045,8 @@ def report_dropped_io(vmap_paths, vmf_path: str, restore_self=False):
 
         pushed = {}                              # props renamed push_<mass>_<name> (PROP_MASS_RENAME): old name -> new name
         for m in ments:
-            if m["name"] and _PROP_NAME_HAS_MASS_RE.match(m["name"]):
-                rest = _PROP_NAME_HAS_MASS_RE.sub("", m["name"])
+            if m["name"] and _name_mass(m["name"]) is not None:
+                rest = _name_without_mass(m["name"])
                 pushed.setdefault(rest.lower(), m["name"].lower())
                 wt = re.match(r"^w\d+(?:\.\d+)?x\d+(?:\.\d+)?x\d+(?:\.\d+)?a?_(.+)$", rest, re.I)   # PHYSBOX_WEIGHT_AUTO's tag
                 if wt:
@@ -30665,7 +32368,7 @@ def report_missing_entities(vmap_paths, vmf_path: str):
             continue
         vents = _without_vmf_skybox(all_vents, vmf_path, ments)
         def nm(x):
-            return _PROP_NAME_HAS_MASS_RE.sub("", x["name"]).lower()
+            return _name_without_mass(x["name"]).lower()
         def centre(x):
             return tuple((a + b) / 2 for a, b in zip(*x["bbox"])) if x["bbox"] else tuple(x["origin"] or (0, 0, 0))
         def size(x):
@@ -32245,7 +33948,7 @@ def find_asset(asset_rel_path: str):
 
 # ======================================================================== MAIN
 
-SCRIPT_VERSION = "2026-11-30h"
+SCRIPT_VERSION = "2026-12-19a"
 
 _PASS_TIMES = []
 
@@ -32271,7 +33974,7 @@ _TIMED_STEPS = ("fix_tool_material_paths", "restore_missing_faces", "remove_orig
                 "check_player_equips", "fix_brush_render", "add_water_volumes", "add_map_scripts", "add_door_default_sounds", "add_button_sounds", "convert_soft_barriers", "convert_shared_teleports", "convert_equips", "collapse_prefabs", "split_3d_skybox", "rebuild_map_lighting", "report_entity_seams",
                 "make_radars", "report_missing_entities", "report_dropped_io", "convert_one_vtf_to_vtex", "find_same_name_elsewhere",
                 "_scan_vmaps", "_save_map", "_new_map", "_flush_vmaps", "match_vmfs",
-                "restore_skybox_shell", "sync_skybox_lighting", "fix_mesh_links", "convert_addoutputs", "convert_lasers_and_teslas",
+                "restore_skybox_shell", "sync_skybox_lighting", "skybox_water_fill", "skybox_water_probes", "fix_mesh_links", "convert_addoutputs", "convert_lasers_and_teslas",
                 "convert_particle_systems", "fix_named_illusionaries", "sky_occluder_and_clips", "fix_obsolete_entities",
                 "port_skybox_materials", "add_door_unbreakable", "prepare_trigger_pushes", "weld_near_vertices", "seal_hairline_cracks", "split_long_physbox_pieces", "fix_skewed_texture_axes", "convert_spotlights", "fix_counter_cases",
                 "fix_glass_backs", "fix_glass_flush", "fix_light_inputs", "fix_rotdoor_direction", "rebuild_displacements", "remove_entity_copies",
@@ -33251,6 +34954,9 @@ def main():
         RUN.overlay_vmats |= {_brace_material(x).lower() for x in RUN.overlay_vmats if "{" in x}
     if MESH_LINK_FIX:
         step("mesh_links", fix_mesh_links(vmaps))
+    if PHYSBOX_MULTIPLAYER:              # first of the physbox steps: every one after it finds a func_physbox
+        _pp = physbox_multiplayer_to_physbox(_playable_vmaps(vmaps))
+        step("physbox_multiplayer", _pp, _pp[0][2:] if not _pp[0].endswith(": 0") else "")
     if PHYSBOX_MESH_CLOSE:
         step("physbox_meshes", weld_near_vertices(vmaps, PHYSBOX_MESH_CLOSE, classes=PHYSBOX_MESH_CLASSES, require_closed=True, kind="physbox_close"))
     _ps_rows = []
@@ -33379,7 +35085,7 @@ def main():
             _gf2 += fix_glass_flush(_group_g, _vmf_g)
         if any(x.startswith("PANE") for x in _gf2):
             step("glass_flush", _gf_log + ["# again after the missing faces and the crack pass:"] + _gf2, _gf2[0][2:] + " (after the crack pass)")
-    if SKY_OCCLUDER or SKY_PLAYERCLIP:
+    if SKY_MATERIAL or SKY_PLAYERCLIP or not SKY_OCCLUDER_IN_CUBEMAPS:
         step("sky", sky_occluder_and_clips(vmaps))
     if DOOR_DEFAULT_SOUNDS:
         per_vmf("door_sounds", add_door_default_sounds, _playable_vmaps(vmaps), need_vmf=False, head=lambda ls: ls[0][2:].split(". ")[0])
@@ -34001,7 +35707,13 @@ def main():
             Path(log("soundevent_ranges")).write_text(
                 "\n".join(f"{n}\t{'everywhere' if r >= SOUND_EVERYWHERE_RADIUS else int(r)}" for n, r in sorted(_ranges.items())),
                 encoding="utf-8")
-        write_soundevents(export_dir, sound_events, log("soundevents_generated"), loop_event_names, _ranges, _vols, _levels)
+        _nocull = set()
+        if SOUND_DRY_MUSIC_NO_CULL:
+            _nocull, _dry_rows = sound_dry_oneshots(vmaps, vmf_of, sound_events, loop_event_names)
+            Path(log("sound_dry_music")).write_text("\n".join(_dry_rows) + "\n", encoding="utf-8")
+            if len(_dry_rows) > 1:
+                print("  sounds: " + _dry_rows[0][2:] + "  (details: " + os.path.basename(log("sound_dry_music")) + ")")
+        write_soundevents(export_dir, sound_events, log("soundevents_generated"), loop_event_names, _ranges, _vols, _levels, _nocull)
     if GENERATE_STEAM_PARTICLES:
         steam_log = ["# env_steam -> info_particle_system. Replace each entity with an info_particle_system at the same "
                      "origin/angles: effect_name = the particle below, start_active = 1 for InitialState 1.",
@@ -34191,9 +35903,6 @@ def main():
     if PHYSBOX_BUOYANCY:
         _pb = set_prop_buoyancy(_playable_vmaps(vmaps))
         step("prop_buoyancy", _pb, _pb[0][2:] if len(_pb) > 1 else "")
-    if PHYSBOX_MULTIPLAYER_TO_PROP:     # after the masses (worked out from the brushwork it replaces)
-        _pp = physbox_multiplayer_to_props(_playable_vmaps(vmaps), export_dir)
-        step("physbox_props", _pp, _pp[0][2:] if _pp and not _pp[0].split(":")[1].startswith(" 0,") else "")
     if PHYS_TRIGGER_WAKE:                # after the rename (the Wake goes to the object's final name)
         _pw = wake_physics_in_triggers(_playable_vmaps(vmaps))
         step("physics_wake", _pw, _pw[0][2:] if _pw and not _pw[0].endswith(": 0 output(s) added") else "")
@@ -34275,10 +35984,6 @@ def main():
             _od2 = fit_overlay_depths(vmaps, vmf_of)
             if any(x.startswith("DEPTH") for x in _od2):
                 step("overlay_depths", _od + ["# after the water pass:"] + _od2, "")
-        if WATER_BUOYANCY:     # after the water pass: the func_waters and their depth boxes exist by then. Before the settling below, which
-            _wb = water_buoyancy(_playable_vmaps(vmaps))        # then takes the triggers' copied faces along (one pass over the map, not two)
-            step("water_buoyancy", _wb, _wb[0][2:] if len(_wb) > 1 else "")
-            _wch = [v for v in vmaps if os.path.isfile(v) and _vmap_version(v) != _wmt.get(v)]
         late_geometry(_wch, "on the meshes the water pass added")
     if ENTITY_PLAYERCLIP_LAYER:
         _ep = entity_playerclip_layer(_playable_vmaps(vmaps))
@@ -34324,7 +36029,7 @@ def main():
     if TRIGGER_GRAVITY_TO_SCRIPT and MAP_SCRIPTS:   # before add_map_scripts, which adds player_velocity.js and registers the Gravity_ inputs
         _tg = convert_trigger_gravity(_playable_vmaps(vmaps))
         step("trigger_gravity", _tg, _tg[0][2:] if len(_tg) > 1 else "")
-    if TRIGGER_THIN_SPLIT:        # again for the triggers made since (water_buoyancy's volumes); one log for both
+    if TRIGGER_THIN_SPLIT:        # again for the triggers made since; one log for both
         _tt2 = split_thin_triggers(_playable_vmaps(vmaps))
         _n_tt = sum(int(r[0].rsplit(": ", 1)[-1]) for r in (_tt_rows, _tt2) if r and r[0].rsplit(": ", 1)[-1].isdigit())
         step("trigger_thin", [_tt2[0].rsplit(": ", 1)[0] + f": {_n_tt}"] + _tt_rows[1:] + _tt2[1:])
@@ -34345,6 +36050,9 @@ def main():
     if EXPLODE_MAGNITUDE:
         _em = convert_explode_magnitude(_playable_vmaps(vmaps))
         step("explode_magnitude", _em, _em[0][2:] if len(_em) > 1 else "")
+    if ENV_EXPLOSION_PARTICLE:   # after EXPLODE_MAGNITUDE, which adds env_explosions
+        _ex = convert_explosions(_playable_vmaps(vmaps), export_dir)
+        step("explosions", _ex, _ex[0][2:] if len(_ex) > 1 else "")
     if DOOR_UNBREAKABLE:         # after every pass that renames entities (a parent shared by two entities gets its own name late)
         step("door_unbreakable", add_door_unbreakable(_playable_vmaps(vmaps)))
     if SERVERCOMMAND_SM_SAY:
@@ -34356,9 +36064,15 @@ def main():
     if PHYSBOX_OVERLAP_NOCOLLIDE:
         _po = add_overlap_collision_pairs(_playable_vmaps(vmaps))
         step("physbox_overlap", _po, _po[0][2:] if len(_po) > 1 else "")
+    if EMBEDDED_DEST_SOLID:
+        per_vmf("embedded_destinations", solidify_embedded_destinations, _playable_vmaps(vmaps),
+                head=lambda ls: ls[0][2:] if ls and ls[0].startswith("# ") else "")
     if PHYSBOX_RIDER_DECK:
-        _rd = add_rider_decks(_playable_vmaps(vmaps))
+        _rd = add_rider_decks(_playable_vmaps(vmaps), export_dir)
         step("rider_decks", _rd, _rd[0][2:] if len(_rd) > 1 else "")
+    if ENTITY_MIXED_COLLISION:       # after every step that makes or copies collision meshes (shrink hulls, decks)
+        _mc = mixed_entity_collision(_playable_vmaps(vmaps))
+        step("mixed_collision", _mc, _mc[0][2:] if len(_mc) > 1 else "")
     if ROUND_SOUND_STOP:
         step("round_sounds", stop_sounds_each_round(_playable_vmaps(vmaps)))
     if TEAM_INTRO_OFF:
@@ -34384,9 +36098,15 @@ def main():
         # as the next run would (imported here, ze_LOTR_Mines_of_Moria: a piece of a rock face took another .vmf side's U axis on the
         # second run; mg_hellz: a turned patch among a floor's pieces)
         settle_faces(_main_vmaps(vmaps, primary), "on the faces the lighting step cut")
+    if WATER_SKYBOX_FILL:            # after the water pass (the skybox water's own materials), before its probe volume is placed
+        _swf = skybox_water_fill(_main_vmaps(vmaps, primary))
+        step("skybox_water_fill", _swf, _swf[0][2:] if len(_swf) > 1 else "")
+    if WATER_SKYBOX_PROBES:          # after the water pass (the skybox map's func_water)
+        _swp = skybox_water_probes(_main_vmaps(vmaps, primary))
+        step("skybox_water_probes", _swp, _swp[0][2:] if len(_swp) > 1 else "")
     if PROBE_COVER_ENTITIES:         # after the lighting rebuild, which makes the probe volumes
-        _pc = probe_cover_entities(_main_vmaps(vmaps, primary))
-        step("probe_cover", _pc, _pc[0][2:] if _pc and not _pc[0].endswith(": 0") else "")
+        per_vmf("probe_cover", probe_cover_entities, _main_vmaps(vmaps, primary), need_vmf=False,
+                head=lambda ls: ls[0][2:] if ls and ls[0].startswith("# ") and not ls[0].endswith(": 0") else "")
     if PROBE_DETAIL_ENTITIES:        # after the lighting rebuild (and the cover step), which make the room volumes
         _pd = probe_detail_entities(_main_vmaps(vmaps, primary))
         step("probe_detail", _pd, _pd[0][2:] if _pd and not _pd[0].endswith(": 0") else "")
@@ -34420,6 +36140,10 @@ def main():
     Path(log("sprites_mapped")).write_text(
         "\n".join(f"{k}\t-> {v}" for k, v in sorted(sprite_refs.items())), encoding="utf-8")
     write_log("models_imported", sorted(models_imported))
+    if GAME_MODEL_WINS and _source1_game_root():
+        _gm = [_GAME_MODEL_ROWS[k] for k in sorted(_GAME_MODEL_ROWS)]
+        write_log("game_models", [f"# models the map packs under the path of one of CS:GO's own, with other contents: CS:GO's used for "
+                                  f"{sum(r.startswith('GAME') for r in _gm)}, the map's kept for {sum(r.startswith('KEPT') for r in _gm)}"] + _gm)
     _remap_recs = orphan_records if VMDL_REMAP_BARE_MATERIALS else \
         {r_ for r_ in orphan_records if MISSING_BLACK_FIX and r_[2] == (cs2_black_material(),)}
     _remap_recs = set(_remap_recs) | iris_recs
