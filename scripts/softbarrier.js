@@ -76,8 +76,11 @@ function mapEntries() {
     return keys.length === 1 ? DATA[keys[0]] : [];
 }
 const ENTRIES = mapEntries();
-const baseName = (n) => String(n || "").replace(/&\d+$/, "").toLowerCase();   // a point_template's name fixup taken off
 const NAMES = new Set(ENTRIES.map((d) => d.n.toLowerCase()));
+// A point_template renames its copies: CS:GO adds "&0001", CS2 adds "_1" (seen in game: t_ball1 -> t_ball1_1). The name as it is comes
+// first, so a name that really ends in _<number> is still found.
+const nameForms = (n) => { const s = String(n || ""); return [s, s.replace(/&\d+$/, ""), s.replace(/_\d+$/, "")]; };
+const baseName = (n) => { const f = nameForms(String(n || "").toLowerCase()); return f.find((k) => NAMES.has(k)) || f[1]; };
 
 const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
 const say = (s) => csApi.Msg(`[softbarrier] ${s}`);
@@ -175,7 +178,7 @@ function think() {
     for (const Z of zones.values()) {
         if (!Z.ent.IsValid()) continue;
         for (const pawn of [...Z.inside]) {
-            if (!pawn.IsValid()) {
+            if (!pawn.IsValid() || !pawn.IsAlive()) {      // gone, or dead: no longer in it (a new touch says so when he is again)
                 Z.inside.delete(pawn);
                 continue;
             }
@@ -197,6 +200,12 @@ function start(why) {
 Instance.OnActivate(() => start("on"));
 Instance.OnRoundStart(() => start("round start"));     // map entities are new every round
 if (typeof Instance.OnScriptReload === "function") Instance.OnScriptReload({ after: () => start("reloaded") });
+// A player who comes back to life is in no barrier until one says so: slow() works from his place against the barrier's two
+// faces wherever he is, so one left in a barrier's list would be slowed all over the map.
+if (typeof Instance.OnPlayerReset === "function") Instance.OnPlayerReset(({ player }) => {
+    const pawn = toPawn(player);
+    if (pawn) for (const Z of zones.values()) Z.inside.delete(pawn);
+});
 Instance.OnScriptInput("sb_rescan", () => scan());
 
 const arg = (a) => String(a === undefined ? "" : a).trim();

@@ -182,10 +182,13 @@ const MD = mapData();
 const ENTRIES = MD ? MD.t : [];
 const MODEL_MASS = MD && MD.m ? MD.m : {};
 const NAME_MASS = MD && MD.pm ? MD.pm : {}; // func_physbox name -> mass (a physbox has no model to look it up by)
-const baseName = (n) => String(n || "").replace(/&\d+$/, "").toLowerCase(); // a point_template's name fixup taken off
+// A point_template renames its copies: CS:GO adds "&0001", CS2 adds "_1" (seen in game: t_ball1 -> t_ball1_1). The name as it is comes
+// first, so a name that really ends in _<number> is still found.
+const nameForms = (n) => { const s = String(n || ""); return [s, s.replace(/&\d+$/, ""), s.replace(/_\d+$/, "")]; };
+const baseName = (n, has) => { const f = nameForms(String(n || "").toLowerCase()); return f.find((k) => k && has(k)) || f[1]; };
 const BY_NAME = new Map(); // name -> entry indexes (every push has a name: the converter names the unnamed ones)
 ENTRIES.forEach((e, i) => {
-    const k = baseName(e.n);
+    const k = String(e.n || "").toLowerCase();
     if (k) (BY_NAME.get(k) || BY_NAME.set(k, []).get(k)).push(i);
 });
 
@@ -274,7 +277,7 @@ let onceUsed = new Set(); // Once Only triggers already fired, so a second hook 
 // the data entry of a trigger: its name, then the nearest place (preferring entries not hooked yet; a point_template can spawn the
 // same push many times, anywhere)
 function findEntry(ent) {
-    const list = BY_NAME.get(baseName(ent.GetEntityName()));
+    const list = BY_NAME.get(baseName(ent.GetEntityName(), (k) => BY_NAME.has(k)));
     if (!list) return -1;
     const o = ent.GetAbsOrigin();
     let best = -1, bestD = Infinity;
@@ -321,7 +324,7 @@ function scan() {
     if (!BY_NAME.size) return [];
     const free = new Set(zones.keys()), todo = [], added = [];
     for (const ent of csApi.FindEntitiesByClass("trigger_multiple")) {
-        if (!ent.IsValid() || !BY_NAME.has(baseName(ent.GetEntityName()))) continue;
+        if (!ent.IsValid() || !BY_NAME.has(baseName(ent.GetEntityName(), (k) => BY_NAME.has(k)))) continue;
         if (free.has(ent)) free.delete(ent);
         else todo.push(ent);
     }
@@ -478,7 +481,8 @@ function massOf(ent) {
     if (m) return Number(m[1].replace("p", "."));
     m = /^push_(\d+(?:\.\d+)?)_/i.exec(n);
     if (m) return Number(m[1]);
-    if (NAME_MASS[baseName(n)]) return NAME_MASS[baseName(n)];
+    const pk = baseName(n, (k) => !!NAME_MASS[k]);
+    if (NAME_MASS[pk]) return NAME_MASS[pk];
     try {
         const model = typeof ent.GetModelName === "function" ? String(ent.GetModelName()).replace(/\\/g, "/").toLowerCase() : "";
         if (MODEL_MASS[model]) return MODEL_MASS[model];

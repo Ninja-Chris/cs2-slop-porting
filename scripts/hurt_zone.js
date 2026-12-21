@@ -891,10 +891,16 @@ Instance.OnPlayerDisconnect(({ playerSlot }) => {
     for (const z of zones) {
         z.inside.delete(playerSlot);
         z.per.delete(playerSlot);
+        z.acc.delete(playerSlot);             // (the next player in the slot does not start with his part of a point)
     }
 });
 Instance.OnPlayerReset(({ player }) => {
     const slot = slotOf(player);
     if (slot === undefined) return;
-    for (const z of zones) z.per.delete(slot); // a respawn restarts the "time in the zone" clock
+    for (const z of zones) {
+        z.per.delete(slot); // a respawn restarts the "time in the zone" clock
+        // and he is in no trigger until one says so again. A zone that is off does not look at who is in it, so a player who
+        // died in one and came back elsewhere in the same round would be hurt wherever he stood once it was turned on.
+        z.inside.delete(slot);
+    }
 });

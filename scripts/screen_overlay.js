@@ -155,8 +155,8 @@ function reset(why) {
 try {
     Instance.SetThink(() => {
         const now = Instance.GetGameTime();
+        Instance.SetNextThink(now);                 // first, so an error can't stop the loop
         if (active && slot >= 0 && until >= 0 && now >= until) startSlot(active, slot + 1);
-        Instance.SetNextThink(now);
     });
 } catch (e) {
     if (!String(e).includes("already registered")) throw e;
